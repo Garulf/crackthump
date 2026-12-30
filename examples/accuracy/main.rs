@@ -5,6 +5,7 @@
 mod exact;
 mod grid;
 mod measured;
+mod town;
 
 use std::process::ExitCode;
 
@@ -24,6 +25,7 @@ use crackthump::scene::{Beyond, Head, Listener, Round, Shot, Site, aged_for, com
 use crackthump::shockwave;
 use exact::{BIN, Door, Hall, Screen};
 use measured::OCTAVES;
+use town::Town;
 
 const INCH: f64 = 0.0254;
 const FOOT: f64 = 0.3048;
@@ -102,6 +104,7 @@ const PARTS: &[(&str, Work)] = &[
     ("edges", edges),
     ("walls", walls),
     ("rooms", rooms),
+    ("town", through_a_town),
     ("doors", out_of_a_door),
     ("doors, coming in", in_by_a_door),
 ];
@@ -952,7 +955,9 @@ fn rooms() -> Part {
             let (gun, rounds, lean) = (&gun, &rounds, &lean);
             scope.spawn(move || {
                 let traced = exact::traced(&hall, at, AIM, lean);
-                let shots = rounds.each_ref().map(|round| played(&hall, at, gun, round));
+                let around = boxed([0.0; 3], hall.walls, hall.material, hall.floor);
+                let site = Site::new(around);
+                let shots = rounds.each_ref().map(|round| played(&site, at, gun, round));
                 let bins = shots.iter().map(Vec::len).min().unwrap_or(0);
                 let mean = |i: usize, b: usize| {
                     shots.iter().map(|s| s[i][b]).sum::<f64>() / shots.len() as f64
@@ -1007,6 +1012,91 @@ fn rooms() -> Part {
         heading: "What a place adds to the direct sound, dB against it",
         source: "exact: 400,000 rays traced through the same place\n  given: what a blast loses by its own strength, which rays do not"
             .into(),
+        checks,
+    }
+}
+
+/// What comes back to a shooter on their way along a street, step by step: how
+/// far off it is on average and typically, and how much it changes.
+fn through_a_town() -> Part {
+    const MUZZLE: Vec3 = [0.2, 0.7, -0.15];
+    /// Less than this against the shot itself nobody hears, dB.
+    const FAINT: f64 = -45.0;
+    const WINDOWS: [(f64, f64); 3] = [(0.012, 0.05), (0.05, 0.15), (0.15, 0.4)];
+    let gun = *gun(REMINGTON_308).unwrap();
+    let tuned = calibrate(gun.cartridge);
+    let mut rng = Rng::new(5);
+    let rounds: [Round; 2] =
+        std::array::from_fn(|_| Round::bake(&gun, Muzzle::Bare, tuned, true, &mut rng));
+    let lean = Directivity::new(Muzzle::Bare);
+    let metres = exact::metres(MUZZLE);
+    let ahead = lean.towards(-MUZZLE[1] / metres as f32);
+    let direct = (f64::from(ahead) / metres).powi(2);
+    let worn = worn(&gun, Muzzle::Bare, metres).map(|db| 10f64.powf(db / 10.0));
+    let town = Town::new();
+    let ears: Vec<Vec3> = Town::walk().collect();
+    let level = |bins: &[[f64; 3]], b: usize, (from, to): (f64, f64)| {
+        let bins = &bins[(from / BIN) as usize..(to / BIN) as usize];
+        (10.0 * bins.iter().map(|e| e[b]).sum::<f64>().log10()).max(FAINT)
+    };
+    let step = |ear: &Vec3| -> [[[f64; 2]; 3]; 3] {
+        let site = Site::new(town.around(*ear));
+        let ours = rounds.each_ref().map(|r| played(&site, MUZZLE, &gun, r));
+        let traced = town.traced(*ear, MUZZLE, AIM, &lean);
+        let start = (metres / air::SOUND_SPEED / BIN) as usize;
+        std::array::from_fn(|b| {
+            WINDOWS.map(|window| {
+                let ours = ours.iter().map(|o| level(o, b, window)).sum::<f64>();
+                let truly: Vec<_> = (traced[start..].iter())
+                    .map(|e| e.map(|e| e * worn[b] / direct))
+                    .collect();
+                [ours / rounds.len() as f64, level(&truly, b, window)]
+            })
+        })
+    };
+    let walked: Vec<[[[f64; 2]; 3]; 3]> = std::thread::scope(|scope| {
+        let running: Vec<_> = (ears.chunks(ears.len().div_ceil(4)))
+            .map(|some| scope.spawn(|| some.iter().map(step).collect::<Vec<_>>()))
+            .collect();
+        (running.into_iter())
+            .flat_map(|r| r.join().expect("a walk panicked"))
+            .collect()
+    });
+    let mean = |values: &mut dyn Iterator<Item = f64>| {
+        let all: Vec<f64> = values.collect();
+        all.iter().sum::<f64>() / all.len() as f64
+    };
+    let mut checks = vec![];
+    for (b, band) in ["bass", "middle", "treble"].into_iter().enumerate() {
+        for (w, (from, to)) in WINDOWS.into_iter().enumerate() {
+            let at = |step: &[[[f64; 2]; 3]; 3]| step[b][w];
+            let off = |step: &[[[f64; 2]; 3]; 3]| at(step)[0] - at(step)[1];
+            let change = |whose: usize| {
+                mean(
+                    &mut walked
+                        .windows(2)
+                        .map(|s| (at(&s[1])[whose] - at(&s[0])[whose]).abs()),
+                )
+            };
+            let average = |whose: usize| mean(&mut walked.iter().map(|s| at(s)[whose]));
+            let window = format!("{band}, {:.0} to {:.0} ms", from * 1e3, to * 1e3);
+            let mut check = |what: &str, ours, reference, most| {
+                checks.push(Check {
+                    what: format!("{window}, {what}"),
+                    ours,
+                    reference,
+                    within: Within::By(most),
+                });
+            };
+            check("on average", average(0), average(1), 3.0);
+            let typical = mean(&mut walked.iter().map(|s| off(s).abs()));
+            check("off at a step", typical, 0.0, 4.0);
+            check("changes from step to step", change(0), change(1), 1.0);
+        }
+    }
+    Part {
+        heading: "What comes back along a street with gaps, dB against the shot",
+        source: "exact: 60,000 rays traced through the same street from each step".into(),
         checks,
     }
 }
@@ -1475,8 +1565,7 @@ fn listener() -> Listener {
 }
 
 /// Energy per band and bin after the direct sound, which counts 1.
-fn played(hall: &Hall, at: Vec3, gun: &Gun, round: &Round) -> Vec<[f64; 3]> {
-    let site = Site::new(boxed([0.0; 3], hall.walls, hall.material, hall.floor));
+fn played(site: &Site, at: Vec3, gun: &Gun, round: &Round) -> Vec<[f64; 3]> {
     let shot = Shot {
         gun,
         round,
@@ -1491,7 +1580,7 @@ fn played(hall: &Hall, at: Vec3, gun: &Gun, round: &Round) -> Vec<[f64; 3]> {
     compose(
         &shot,
         &listener(),
-        &site,
+        site,
         &Between::Nothing,
         &mut Rng::new(6),
         |v| voices.push(v),

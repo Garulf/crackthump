@@ -2,19 +2,15 @@
 //! again, until it is spent or out in the open.
 
 use crate::acoustics::{
-    DIRECTIONS, Hit, Surroundings, Vec3, along, direction, dot, length, sub, unit,
+    DIRECTIONS, Hit, REACH, Surroundings, Vec3, along, direction, dot, length, sub, unit,
 };
 use crate::air;
 use crate::rng::Rng;
 
-/// Joints, fittings and clutter take this much more than the bare samples
-/// the tables were measured on.
-pub const FITTINGS: f32 = 0.04;
-
 /// Rays are sent out in even handfuls, the more the sooner they get lost.
 const HANDFUL: usize = 768;
-const MOST_HANDFULS: usize = 30;
-const ENOUGH_BOUNCES: usize = 40_000;
+const MOST_HANDFULS: usize = 60;
+const ENOUGH_BOUNCES: usize = 100_000;
 const MOST_BOUNCES: usize = 200;
 /// Energy left when a ray is given up, of what it set out with.
 const SPENT: f32 = 1e-3;
@@ -142,17 +138,16 @@ impl Room {
     };
 
     pub fn of(around: &Surroundings) -> Self {
-        Self::and_spread(around).0
+        Self::and_spread(around, &View::of(around)).0
     }
 
-    pub fn and_spread(around: &Surroundings) -> (Self, Spread) {
+    pub fn and_spread(around: &Surroundings, view: &View) -> (Self, Spread) {
         /// Rays enough to tell where the sound is.
-        const FOLLOWED: usize = 2 * HANDFUL;
+        const FOLLOWED: usize = 10 * HANDFUL;
         let mut spread = Spread(Default::default());
-        let Some(middle) = around.middle() else {
+        if view.planes.is_empty() {
             return (Self::OPEN, spread);
-        };
-        let view = View::of(around, middle);
+        }
         let nearest = around.hits().map(|h| h.distance).fold(f32::MAX, f32::min);
         let mut heard = Heard::new(nearest.clamp(0.3, 1.5));
         let mut rng = Rng::new(1);
@@ -162,7 +157,7 @@ impl Room {
                 let from = view.beside(ray);
                 let way = evenly(ray, &mut rng);
                 let noted = (rays < FOLLOWED).then_some(&mut spread);
-                bounces += follow(&view, from, way, &mut heard, noted, &mut rng);
+                bounces += follow(view, from, way, &mut heard, noted, &mut rng);
             }
             rays += HANDFUL;
         }
@@ -193,11 +188,13 @@ impl Room {
 }
 
 /// Everything found to lie in one plane, seen from the middle at the origin.
-struct Plane {
-    normal: Vec3,
-    offset: f32,
-    kept: [f32; 3],
-    scatter: f32,
+pub struct Plane {
+    pub normal: Vec3,
+    pub offset: f32,
+    /// What it sends back of each band's energy, and which part of that not as
+    /// a mirror would.
+    pub kept: [f32; 3],
+    pub scatter: f32,
 }
 
 impl Plane {
@@ -212,20 +209,15 @@ impl Plane {
 }
 
 /// The surroundings as the rays saw them.
-struct View {
-    planes: Vec<Plane>,
+pub struct View {
+    /// Where the rays set out from.
+    pub middle: Vec3,
+    pub planes: Vec<Plane>,
     /// Which way each ray went, and which of the planes it met.
     rays: Vec<(Vec3, Option<usize>)>,
-    sky: Vec<Patch>,
-}
-
-/// One of [`PATCHES`] by [`PATCHES`] small parts of all directions.
-#[derive(Clone, Copy)]
-struct Patch {
-    /// What the closest ray met.
-    met: Option<usize>,
-    /// Bit by bit, the planes met by any ray close by.
-    near: u128,
+    /// For each of [`PATCHES`] by [`PATCHES`] small parts of all directions, bit
+    /// by bit the planes that reach there.
+    sky: Vec<u128>,
 }
 
 const PATCHES: usize = 32;
@@ -256,7 +248,8 @@ fn middle_of(patch: usize) -> Vec3 {
 }
 
 impl View {
-    fn of(around: &Surroundings, middle: Vec3) -> Self {
+    pub fn of(around: &Surroundings) -> Self {
+        let middle = around.middle().unwrap_or_default();
         let mut planes = vec![];
         let rays: Vec<_> = around
             .hits
@@ -270,29 +263,30 @@ impl View {
                 None => (direction(i), None),
             })
             .collect();
-        let sky = (0..PATCHES * PATCHES)
-            .map(|i| {
-                /// The rays lie some 25 degrees apart: this is 20.
-                const NEAR: f32 = 0.94;
-                let there = middle_of(i);
-                let mut closest = (-1.0, None);
-                let mut near = 0;
-                for (ray, met) in &rays {
-                    let close = dot(*ray, there);
-                    if let (true, Some(plane)) = (close > NEAR, met) {
-                        near |= 1 << plane;
-                    }
-                    if close > closest.0 {
-                        closest = (close, *met);
-                    }
-                }
-                Patch {
-                    met: closest.1,
-                    near,
-                }
-            })
-            .collect();
-        Self { planes, rays, sky }
+        // A ray that met a plane tells that it is there, one that went through
+        // it to something behind that it is not; between them the nearer is
+        // right. Between the walls of a closed room none tells of a gap.
+        let mut sky = vec![0; PATCHES * PATCHES];
+        for (i, plane) in planes.iter().enumerate() {
+            let told: Vec<(Vec3, bool)> = (rays.iter().zip(&around.hits))
+                .filter_map(|((way, met), hit)| {
+                    let there = *met == Some(i);
+                    let seen = hit.map_or(REACH, |h| h.distance);
+                    (there || plane.distance_towards(*way) < seen).then_some((*way, there))
+                })
+                .collect();
+            for (j, reaching) in sky.iter_mut().enumerate() {
+                let way = middle_of(j);
+                let nearest = (told.iter()).max_by(|a, b| dot(a.0, way).total_cmp(&dot(b.0, way)));
+                *reaching |= u128::from(nearest.is_some_and(|n| n.1)) << i;
+            }
+        }
+        Self {
+            middle,
+            planes,
+            rays,
+            sky,
+        }
     }
 
     /// A place for a gun, level with the listener and a few metres off.
@@ -325,18 +319,9 @@ impl View {
         found
     }
 
-    /// Whether a plane reaches `point`, by the rays that went that way: the
-    /// closest met it, another did, or what the closest met is not much farther
-    /// off, so that something must be here.
-    fn reaches(&self, plane: usize, point: Vec3) -> bool {
-        const BEFORE: f32 = 0.8;
-        let there = unit(point);
-        let Patch { met, near } = self.sky[patch(there)];
-        met == Some(plane)
-            || near & (1 << plane) != 0
-            || met.is_some_and(|met| {
-                length(point) > BEFORE * self.planes[met].distance_towards(there)
-            })
+    /// Whether a plane reaches `point`, seen from the middle.
+    pub fn reaches(&self, plane: usize, point: Vec3) -> bool {
+        self.sky[patch(unit(point))] & (1 << plane) != 0
     }
 }
 
@@ -353,7 +338,7 @@ fn sort_in(planes: &mut Vec<Plane>, hit: &Hit, point: Vec3) -> usize {
         planes.push(Plane {
             normal: hit.normal,
             offset,
-            kept: surface.absorption.map(|a| 1.0 - (a + FITTINGS).min(1.0)),
+            kept: surface.kept(),
             scatter: surface.scatter,
         });
         planes.len() - 1
@@ -513,7 +498,7 @@ mod tests {
     fn a_box_rings_as_its_size_and_walls_say() {
         let room = hall([4.0, 4.0, 3.0, 3.0, 1.5, 1.5].map(Some), Material::Concrete);
         assert!((room.mean_path / 3.2 - 1.0).abs() < 0.15, "{room:?}");
-        let lost = 0.02 + FITTINGS;
+        let lost = 1.0 - Material::Concrete.surface().kept()[1];
         let expected = 16.0 * std::f32::consts::PI / (180.0 * lost) * (1.0 - lost).powi(2);
         let rings = whole(&room);
         assert!((rings / expected - 1.0).abs() < 0.35, "{room:?} {expected}");
@@ -529,6 +514,8 @@ mod tests {
         assert_eq!(whole(&room), 0.0);
     }
 
+    /// Many rays through the same room bring back 0.22 of the energy, and that
+    /// 0.83 as late.
     #[test]
     fn opening_a_wall_lets_the_sound_out() {
         let walls = [4.0, 4.0, 3.0, 3.0, 1.5, 1.5].map(Some);
@@ -536,10 +523,38 @@ mod tests {
         let mut walls = walls;
         walls[0] = None;
         let open = hall(walls, Material::Concrete);
-        assert!(whole(&open) < 0.6 * whole(&shut), "{open:?} {shut:?}");
-        assert!(
-            open.lateness[0] < 0.8 * shut.lateness[0],
-            "{open:?} {shut:?}"
-        );
+        let energy = open.ringing[0] / shut.ringing[0];
+        let lateness = open.lateness[0] / shut.lateness[0];
+        assert!((0.18..0.27).contains(&energy), "{energy}");
+        assert!((0.78..0.9).contains(&lateness), "{lateness}");
+    }
+
+    /// Beside the end of a long wall there is nothing to throw anything back,
+    /// however near the wall that the rays saw is.
+    #[test]
+    fn a_wall_that_ends_does_not_ring_past_its_end() {
+        let ringing = |end: f32| {
+            let mut around = boxed(
+                [0.0; 3],
+                [Some(8.0), Some(8.0), None, None, None, Some(1.6)],
+                Material::Brick,
+                Material::Asphalt,
+            );
+            for (i, hit) in around.hits.iter_mut().enumerate() {
+                let is_wall = |h: &Hit| h.normal[2] == 0.0;
+                if hit.is_some_and(|h| is_wall(&h) && h.point[1] > end) {
+                    let down = direction(i)[2];
+                    *hit = (down < -0.01).then(|| Hit {
+                        distance: 1.6 / -down,
+                        point: direction(i).map(|x| x * 1.6 / -down),
+                        normal: [0.0, 0.0, 1.0],
+                        material: Material::Asphalt,
+                    });
+                }
+            }
+            whole(&Room::of(&around))
+        };
+        let (between, past) = (ringing(1e3), ringing(-6.0));
+        assert!(past < 0.12 * between, "{past} {between}");
     }
 }

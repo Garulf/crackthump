@@ -8,7 +8,6 @@ use crackthump::air;
 use crackthump::blast::Directivity;
 use crackthump::gas::RATE;
 use crackthump::rng::Rng;
-use crackthump::room::FITTINGS;
 
 /// A thin screen with its edge up: how far the gun and the listener are from
 /// its plane and how far below the edge, m.
@@ -269,8 +268,8 @@ pub fn traced_out(
 fn bounce(hall: &Hall, wall: usize, way: &mut Vec3, energy: &mut [f32; 3], rng: &mut Rng) {
     let material = if wall == 5 { hall.floor } else { hall.material };
     let surface = material.surface();
-    for (e, a) in energy.iter_mut().zip(surface.absorption) {
-        *e *= 1.0 - (a + FITTINGS).min(1.0);
+    for (e, kept) in energy.iter_mut().zip(surface.kept()) {
+        *e *= kept;
     }
     let (axis, out) = (wall / 2, if wall.is_multiple_of(2) { 1.0 } else { -1.0 });
     if rng.unit() < surface.scatter {

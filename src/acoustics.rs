@@ -68,6 +68,17 @@ pub struct Surface {
     pub density: f32,
 }
 
+impl Surface {
+    /// Joints, fittings and clutter take this much more than the bare samples
+    /// the tables were measured on.
+    const FITTINGS: f32 = 0.04;
+
+    /// Share of each band's energy that comes back.
+    pub fn kept(&self) -> [f32; 3] {
+        self.absorption.map(|a| 1.0 - (a + Self::FITTINGS).min(1.0))
+    }
+}
+
 impl Material {
     pub fn surface(self) -> Surface {
         let (absorption, scatter, density) = match self {

@@ -15,7 +15,7 @@ use crate::gas::RATE;
 use crate::interior::Burn;
 use crate::mixer::{Destination, OUTPUT_RATE, Place, Voice};
 use crate::rng::Rng;
-use crate::room::{self, Room, Spread, anywhere};
+use crate::room::{self, Room, Spread, View, anywhere};
 use crate::shockwave;
 
 /// The distances a round's blast is kept for, with all that the air has done
@@ -183,58 +183,21 @@ pub struct Site {
     spread: Spread,
     /// [`Place::delays`] of the room.
     delays: [f32; 2],
-    mirrors: Vec<Mirror>,
-}
-
-struct Mirror {
-    normal: Vec3,
-    offset: f32,
-    reflected: [f32; 3],
-    /// Where rays met it, and how far around each it is known to reach.
-    seen: Vec<(Vec3, f32)>,
+    view: View,
 }
 
 impl Site {
     pub fn new(around: Surroundings) -> Self {
-        let (room, spread) = Room::and_spread(&around);
-        let mirrors = mirrors(&around);
+        let view = View::of(&around);
+        let (room, spread) = Room::and_spread(&around, &view);
         Self {
             around,
             room,
             spread,
             delays: Place::delays(&room),
-            mirrors,
+            view,
         }
     }
-}
-
-fn mirrors(around: &Surroundings) -> Vec<Mirror> {
-    const SAME_WAY: f32 = 0.98;
-    let mut mirrors: Vec<Mirror> = vec![];
-    for hit in around.hits() {
-        let surface = hit.material.surface();
-        if surface.scatter > 0.7 {
-            continue;
-        }
-        let offset = dot(hit.normal, hit.point);
-        let reach = hit.distance * (8.0 * std::f32::consts::PI / DIRECTIONS as f32).sqrt();
-        let same = |m: &&mut Mirror| {
-            dot(m.normal, hit.normal) > SAME_WAY
-                && (m.offset - offset).abs() < 0.4 + 0.02 * hit.distance
-        };
-        match mirrors.iter_mut().find(same) {
-            Some(mirror) => mirror.seen.push((hit.point, reach)),
-            None => mirrors.push(Mirror {
-                normal: hit.normal,
-                offset,
-                reflected: surface
-                    .absorption
-                    .map(|a| ((1.0 - a) * (1.0 - surface.scatter)).sqrt()),
-                seen: vec![(hit.point, reach)],
-            }),
-        }
-    }
-    mirrors
 }
 
 /// One way from the gun to the listener.
@@ -563,12 +526,14 @@ impl WayIn {
 
 /// Mirror images in the flat surfaces around the listener.
 fn mirrored(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn) -> Vec<Path> {
-    let mut paths: Vec<Path> = site
-        .mirrors
-        .iter()
-        .filter_map(|mirror| {
-            let height = dot(mirror.normal, shot.muzzle) - mirror.offset;
-            let ours = dot(mirror.normal, listener.position) - mirror.offset;
+    /// Rougher than this is no mirror.
+    const ROUGH: f32 = 0.7;
+    let view = &site.view;
+    let mut paths: Vec<Path> = (view.planes.iter().enumerate())
+        .filter(|(_, mirror)| mirror.scatter <= ROUGH)
+        .filter_map(|(i, mirror)| {
+            let off = |from: Vec3| dot(mirror.normal, sub(from, view.middle)) - mirror.offset;
+            let (height, ours) = (off(shot.muzzle), off(listener.position));
             if height <= 0.0
                 || ours <= 0.0
                 || (matches!(way_in, WayIn::Shared(_)) && height > ours + 5.0)
@@ -578,11 +543,7 @@ fn mirrored(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn) -> Ve
             let image = along(shot.muzzle, mirror.normal, -2.0 * height);
             let way = sub(image, listener.position);
             let point = along(listener.position, way, ours / (ours + height));
-            if !mirror
-                .seen
-                .iter()
-                .any(|(seen, reach)| length(sub(*seen, point)) < *reach)
-            {
+            if !view.reaches(i, sub(point, view.middle)) {
                 return None;
             }
             let distance = length(way).max(FEWEST_METRES);
@@ -600,7 +561,8 @@ fn mirrored(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn) -> Ve
                 from: unit(way),
                 lean,
                 gains: std::array::from_fn(|b| {
-                    screened * lean * air[b] * mirror.reflected[b] / distance
+                    let reflected = (mirror.kept[b] * (1.0 - mirror.scatter)).sqrt();
+                    screened * lean * air[b] * reflected / distance
                 }),
             })
         })
@@ -686,6 +648,7 @@ fn scattered(
         return None;
     }
     let surface = hit.material.surface();
+    let kept = surface.kept();
     let set_out = unit(sub(hit.point, shot.muzzle));
     let lean = shot.round.directivity.towards(dot(set_out, shot.aim));
     let way = distance + hit.distance;
@@ -693,9 +656,7 @@ fn scattered(
     let share = 4.0 / DIRECTIONS as f32 * facing / (distance * distance) * let_in;
     Some((
         way,
-        std::array::from_fn(|b| {
-            share * surface.scatter * (1.0 - surface.absorption[b]) * (lean * air[b]).powi(2)
-        }),
+        std::array::from_fn(|b| share * surface.scatter * kept[b] * (lean * air[b]).powi(2)),
     ))
 }
 
