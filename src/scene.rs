@@ -98,8 +98,8 @@ fn spread(wave: &[f32], rng: &mut Rng) -> Vec<f32> {
     let count = (f64::from(room::BIN) * 1e3 * COPIES_PER_MS) as usize;
     let copies: Vec<(usize, f32)> = (0..count)
         .map(|i| {
-            let late = (i as f64 + f64::from(rng.unit())) / count as f64 * long;
-            (late as usize, rng.signed())
+            let part = (i as f64 + f64::from(rng.unit())) / count as f64;
+            ((part * long) as usize, rng.signed())
         })
         .collect();
     scattered_copies(wave, &copies, long as usize + 1)
@@ -310,10 +310,13 @@ pub fn compose(
                 .sum::<f32>()
                 .sqrt()
         };
-        let gains = std::array::from_fn(|b| lean * fed[b] * bin[b].sqrt());
+        let Some((when, left)) = still_to_come(i, 0.0) else {
+            continue;
+        };
+        let gains = std::array::from_fn(|b| lean * fed[b] * (left * bin[b]).sqrt());
         play(Voice {
             wave: wave.clone(),
-            at: since + f64::from(i as f32 * room::BIN * OUTPUT_RATE as f32),
+            at: since + f64::from(when * OUTPUT_RATE as f32),
             into: head.ears(anywhere(rng), gains),
         });
     }
@@ -526,6 +529,15 @@ fn reverberant(
     })
 }
 
+/// When the echoes of bin `i` start, s after the shot, and which part of them,
+/// where the shot itself takes `there` seconds to: nothing comes before it.
+fn still_to_come(i: usize, there: f32) -> Option<(f32, f32)> {
+    const FIRST: f32 = TRACED_FROM / air::SOUND_SPEED as f32;
+    let (from, to) = (i as f32 * room::BIN, (i + 1) as f32 * room::BIN);
+    let start = from.max(there).max(FIRST);
+    (start < to).then(|| (start, (to - start) / (to - from.max(FIRST))))
+}
+
 /// The place around a gun that is somewhere else than the listener goes on
 /// ringing after the shot, and they hear it by the way out and through the
 /// walls.
@@ -538,49 +550,62 @@ fn ringing_out(
     play: &mut dyn FnMut(Voice),
 ) {
     let Beyond { site, number } = theirs;
-    let Some((from, distance, gains)) = let_out(shot.muzzle, listener.position, between, site)
-    else {
+    let Some(mouth) = let_out(shot.muzzle, listener.position, between, site) else {
         return;
     };
-    let since = shot.at + frames((distance - TRACED_FROM).max(0.0));
+    // A place rings by one clock all over: how far in the gun is does not put
+    // it off, but by the time the shot is at the mouth part of it is over.
+    let since = shot.at + frames(mouth.outside);
+    let there = mouth.inside / air::SOUND_SPEED as f32;
     // The other way round, so that the place does not echo the listener's own.
     let waves = shot.round.spread.iter().rev();
     for (i, (bin, wave)) in site.room.early.iter().zip(waves).enumerate() {
-        let gains: [f32; 3] = std::array::from_fn(|b| gains[b] * bin[b].sqrt());
+        let Some((when, left)) = still_to_come(i, there) else {
+            continue;
+        };
+        let gains: [f32; 3] = std::array::from_fn(|b| mouth.gains[b] * (left * bin[b]).sqrt());
         if gains[0].max(gains[1]).max(gains[2]) > 1e-6 {
             play(Voice {
                 wave: wave.clone(),
-                at: since + f64::from(i as f32 * room::BIN * OUTPUT_RATE as f32),
-                into: head.ears(from, gains),
+                at: since + f64::from(when * OUTPUT_RATE as f32),
+                into: head.ears(mouth.from, gains),
             });
         }
     }
-    let Destination::Ears(ears) = head.ears(from, [1.0; 3]) else {
+    let Destination::Ears(ears) = head.ears(mouth.from, [1.0; 3]) else {
         return;
     };
+    let over = (there - room::RINGS_AFTER).max(0.0);
+    let starts = room::RINGS_AFTER + over;
     play(Voice {
         wave: (shot.round).smeared(2.0 * site.room.mean_path / air::SOUND_SPEED as f32),
-        at: since + f64::from((room::RINGS_AFTER - site.head_start) * OUTPUT_RATE as f32),
+        at: since + f64::from((starts - site.head_start) * OUTPUT_RATE as f32),
         into: Destination::Beyond {
             place: number,
-            gains,
+            gains: std::array::from_fn(|b| {
+                mouth.gains[b] * (-0.5 * over / site.room.lateness[b]).exp()
+            }),
             ears: ears.map(|(_, shaded)| shaded),
         },
     });
 }
 
-/// How a listener outside hears a place ring: from where, from how far, and
-/// at which part of the pressure inside.
+/// Where a place's ringing gets out to the listener.
+struct Mouth {
+    from: Vec3,
+    /// From the gun to it and from it to the listener, m.
+    inside: f32,
+    outside: f32,
+    /// The part of the pressure inside that they hear.
+    gains: [f32; 3],
+}
+
+/// How a listener outside hears a place ring.
 ///
 /// Sound that goes all ways alike is as strong seen through an opening as in
 /// the place itself, from any distance: what counts is how much of what is
 /// round the listener the opening takes up. The walls add what they let by.
-fn let_out(
-    gun: Vec3,
-    listener: Vec3,
-    between: &Between,
-    theirs: &Site,
-) -> Option<(Vec3, f32, [f32; 3])> {
+fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Option<Mouth> {
     /// Of doors and windows, m.
     const HIGH: f32 = 2.2;
     let Between::Wall {
@@ -599,27 +624,39 @@ fn let_out(
         0.5 * (1.0 - (far / (far + area / std::f32::consts::PI)).sqrt())
     }
     let straight = length(sub(listener, gun)).max(FEWEST_METRES);
-    let across = theirs.room.mean_path;
-    let (inside, outside) = around.map_or((across, straight), |bend| {
+    let (inside, outside) = around.map_or((0.0, straight), |bend| {
         (length(sub(bend, gun)), length(sub(listener, bend)))
     });
     let wide = shared * std::f32::consts::TAU * inside;
     let opening = part(wide * HIGH, outside);
     // The mean way between the walls of a cube is two thirds of its side.
-    let side = 1.5 * across;
+    let side = 1.5 * theirs.room.mean_path;
     let wall = part(
         side * side.min(HIGH * 1.5),
         (straight - 0.5 * side).max(1.0),
     );
-    let distance = (inside + outside).max(straight);
-    let air = air::transmission(f64::from(outside));
     let walls = through(*material, *thickness);
+    let by_the_wall = |b: usize| wall * walls[b] * walls[b];
     let elsewhere = 1.0 - shared;
-    let gains = std::array::from_fn(|b| {
-        (elsewhere * (opening + wall * walls[b] * walls[b])).sqrt() * air[b]
-    });
-    let from = unit(sub(around.unwrap_or(gun), listener));
-    Some((from, distance, gains))
+    let gains = |outside: f32| {
+        let air = air::transmission(f64::from(outside));
+        std::array::from_fn(|b| (elsewhere * (opening + by_the_wall(b))).sqrt() * air[b])
+    };
+    let mouth = match around {
+        Some(bend) if opening > by_the_wall(1) => Mouth {
+            from: unit(sub(*bend, listener)),
+            inside,
+            outside,
+            gains: gains(outside),
+        },
+        _ => Mouth {
+            from: unit(sub(gun, listener)),
+            inside: 0.0,
+            outside: straight,
+            gains: gains(straight),
+        },
+    };
+    Some(mouth)
 }
 
 /// The slide or bolt, heard by the same ways as the blast. It sounds alike all
@@ -1005,6 +1042,79 @@ mod tests {
             let again = repeats(&left);
             assert!(again < 0.25, "{again}");
         }
+    }
+
+    #[test]
+    fn nothing_echoes_before_the_shot_is_heard() {
+        let round = round(Muzzle::FlashHider);
+        let shot = shot(&round, [0.0, 3.0, 0.0], [0.0, 1.0, 0.0], false);
+        let corridor = Site::new(boxed(
+            [0.0; 3],
+            [
+                Some(0.8),
+                Some(0.8),
+                Some(9.0),
+                Some(9.0),
+                Some(1.0),
+                Some(1.6),
+            ],
+            Material::Concrete,
+            Material::Concrete,
+        ));
+        assert!(corridor.room.early[0][1] > 0.0);
+        let starts = |v: &Voice| {
+            let peak = v.wave.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let first = v.wave.iter().position(|x| x.abs() > 0.02 * peak).unwrap();
+            v.at + first as f64 * f64::from(OUTPUT_RATE) / RATE
+        };
+        let heard = voices(&shot, &corridor, &Between::Nothing);
+        let action = round.action.as_ref().unwrap();
+        let blast = starts(&heard[0]);
+        for echo in heard.iter().filter(|v| !Arc::ptr_eq(&v.wave, action)) {
+            assert!(starts(echo) > blast - 10.0, "{} {blast}", starts(echo));
+        }
+    }
+
+    /// Sound takes 70 ms from deep inside to the door, and by then most of what
+    /// a yard sends back is over.
+    #[test]
+    fn a_gun_deep_in_a_yard_rings_out_less_than_one_by_the_gate() {
+        let round = round(Muzzle::FlashHider);
+        let yard = Site::new(boxed(
+            [0.0; 3],
+            [Some(5.0), Some(5.0), None, None, None, Some(1.6)],
+            Material::Brick,
+            Material::Concrete,
+        ));
+        let heard = |deep: f32| {
+            // A gate as wide for both.
+            let wall = Between::Wall {
+                around: Some([0.0, 12.0, 0.0]),
+                shared: 0.4 / deep,
+                thickness: 1.0,
+                material: Material::Concrete,
+            };
+            let shot = shot(&round, [0.0, 12.0 + deep, 0.0], [0.0, 1.0, 0.0], false);
+            let theirs = Beyond {
+                site: &yard,
+                number: 7,
+            };
+            let mut voices = vec![];
+            let head = Head::new(&listener());
+            ringing_out(&shot, &listener(), &wall, theirs, &head, &mut |v| {
+                voices.push(v)
+            });
+            voices.retain(|v| matches!(v.into, Destination::Ears(_)));
+            let first = voices.iter().map(|v| v.at).fold(f64::INFINITY, f64::min);
+            assert!(first > frames(12.0 + deep) - 1.0, "{first}");
+            let energy = |v: &Voice| match v.into {
+                Destination::Ears(ears) => ears[0].1[1].powi(2),
+                _ => 0.0,
+            };
+            voices.iter().map(energy).sum::<f32>()
+        };
+        let (near, far) = (heard(4.0), heard(24.0));
+        assert!(far < 0.5 * near, "{far} {near}");
     }
 
     #[test]

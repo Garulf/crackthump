@@ -966,35 +966,55 @@ fn out_of_a_door() -> Part {
         )
     });
     let lean = Directivity::new(Muzzle::Bare);
-    const TO_THE_GUN: Vec3 = [3.0, 4.0, 0.0];
     let cases = [
         (
             "office, 6 m from the door",
             6.0,
             1.2,
-            [4.0, 5.0, 3.0, 4.0, 1.4, 1.6],
+            [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some),
             Material::Plaster,
         ),
         (
             "office, 15 m from the door",
             15.0,
             1.2,
-            [4.0, 5.0, 3.0, 4.0, 1.4, 1.6],
+            [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some),
             Material::Plaster,
         ),
         (
             "concrete hall, 10 m from the gate",
             10.0,
             3.0,
-            [9.0, 11.0, 14.0, 4.0, 4.0, 1.6],
+            [9.0, 11.0, 14.0, 4.0, 4.0, 1.6].map(Some),
             Material::Concrete,
         ),
         (
             "concrete hall, 25 m from the gate",
             25.0,
             3.0,
-            [9.0, 11.0, 14.0, 4.0, 4.0, 1.6],
+            [9.0, 11.0, 14.0, 4.0, 4.0, 1.6].map(Some),
             Material::Concrete,
+        ),
+        (
+            "long hall, gun 24 m from the gate",
+            12.0,
+            3.0,
+            [9.0, 7.0, 6.0, 24.0, 4.0, 1.6].map(Some),
+            Material::Concrete,
+        ),
+        (
+            "hangar open behind, gun 24 m from the gate",
+            12.0,
+            6.0,
+            [
+                Some(12.0),
+                Some(8.0),
+                None,
+                Some(24.0),
+                Some(6.0),
+                Some(1.6),
+            ],
+            Material::Metal,
         ),
     ];
     let checks = std::thread::scope(|scope| {
@@ -1003,7 +1023,7 @@ fn out_of_a_door() -> Part {
             scope.spawn(move || {
                 let hall = Hall {
                     name,
-                    walls: walls.map(Some),
+                    walls,
                     material,
                     floor: Material::Concrete,
                 };
@@ -1012,10 +1032,12 @@ fn out_of_a_door() -> Part {
                     wide,
                     high: 2.2,
                 };
-                let muzzle = [TO_THE_GUN[0], off + TO_THE_GUN[1], 0.0];
+                let from_the_door = [3.0, walls[3].expect("the door's wall"), 0.0];
+                let muzzle = [from_the_door[0], off + from_the_door[1], 0.0];
                 let traced = exact::traced_out(&hall, &door, muzzle, AIM, lean, &before(&door));
                 let ours = heard_outside(&hall, &door, gun, rounds, muzzle);
-                let start = ((off + length(TO_THE_GUN)) as f64 / air::SOUND_SPEED / BIN) as usize;
+                let start =
+                    ((off + length(from_the_door)) as f64 / air::SOUND_SPEED / BIN) as usize;
                 compared_outside(&hall, &ours[start..], &traced[start..])
             })
         });
