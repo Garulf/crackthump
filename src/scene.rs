@@ -820,6 +820,8 @@ struct Door {
     listener: Vec3,
     /// Where what throws it back has to be.
     side: Side,
+    /// How far both sides of it are one place.
+    same: f32,
 }
 
 impl Door {
@@ -856,6 +858,7 @@ impl Door {
             gun,
             listener,
             side: Side::Gun,
+            same: 0.0,
         })
     }
 
@@ -894,7 +897,7 @@ impl Door {
                 (1.0 - p.scatter) * in_the_door(came[2], upright, [twice - above, twice + below])
             });
         let part_upright = in_the_door(came[2], upright, upright) + mirrored.sum::<f32>();
-        let part = (1.0 - mirror.scatter) * part_across * part_upright.min(1.0);
+        let part = (1.0 - self.same) * (1.0 - mirror.scatter) * part_across * part_upright.min(1.0);
         Some((there_and_back / air::SOUND_SPEED as f32, part))
     }
 }
@@ -911,7 +914,13 @@ impl WayIn {
         match *between {
             Between::Nothing | Between::Edges(_) => Self::Free,
             Between::Wall { shared, .. } => Self::Shared(shared),
-            Between::Opening { at, wide, tall, .. } => Self::Through(Door {
+            Between::Opening {
+                at,
+                wide,
+                tall,
+                shared,
+            } => Self::Through(Door {
+                same: together(shared),
                 at,
                 wide,
                 tall,
@@ -935,6 +944,7 @@ impl WayIn {
                 gun,
                 listener,
                 ref side,
+                same,
             }) => {
                 let [x, y, _] = sub(listener, gun);
                 let through = unit([x, y, 0.0]);
@@ -952,7 +962,11 @@ impl WayIn {
                 let [x, y, z] = sub(along(from, sub(to, from), part), at);
                 let aside = (x * through[1] - y * through[0]).abs();
                 let far = tall[usize::from(z > 0.0)].unwrap_or(HIGH);
-                f32::from(u8::from(aside < 0.5 * wide && z.abs() < far))
+                if aside < 0.5 * wide && z.abs() < far {
+                    1.0
+                } else {
+                    same
+                }
             }
         }
     }
@@ -1231,6 +1245,15 @@ fn taken_up(area: f32, distance: f32) -> f32 {
     0.5 * (1.0 - (far / (far + area / std::f32::consts::PI)).sqrt())
 }
 
+/// How far the gun and the listener are in one place, by the share of what is
+/// round the one that the other sees too.
+fn together(shared: f32) -> f32 {
+    /// With more than this there is nothing but a corner or a pillar between, or
+    /// two of them.
+    const SAME: f32 = 0.5;
+    ((shared - SAME) / (1.0 - SAME)).clamp(0.0, 1.0)
+}
+
 /// What a room `mean_path` metres from wall to wall shows of a wall, m^2.
 fn wall_of(mean_path: f32) -> f32 {
     // The mean way between the walls of a cube is two thirds of its side.
@@ -1249,9 +1272,6 @@ fn reverberant(
     site: &Site,
     between: &Between,
 ) -> Fed {
-    /// A gun that shares more than this has nothing but a corner or a pillar
-    /// between.
-    const SAME: f32 = 0.5;
     let whole = direct.distance / air::SOUND_SPEED as f32;
     let over = sub(listener.position, shot.muzzle);
     let towards = |at: Vec3| {
@@ -1266,7 +1286,12 @@ fn reverberant(
                 there: whole,
             };
         }
-        Between::Opening { at, wide, tall, .. } => (at, wide, high(tall), 0.0, [0.0; 3]),
+        Between::Opening {
+            at,
+            wide,
+            tall,
+            shared,
+        } => (at, wide, high(tall), together(shared), [0.0; 3]),
         Between::Wall {
             other: _,
             around,
@@ -1285,7 +1310,7 @@ fn reverberant(
                 at,
                 wide,
                 HIGH,
-                ((shared - SAME) / (1.0 - SAME)).clamp(0.0, 1.0),
+                together(shared),
                 through(material, thickness).map(|kept| onto * kept * kept),
             )
         }
@@ -2094,6 +2119,39 @@ mod tests {
         assert!((0.1..0.5).contains(&fed(0.25)), "{}", fed(0.25));
     }
 
+    /// Between two pillars a gun is in the hall as well, not in another one.
+    #[test]
+    fn a_gun_past_two_pillars_rings_as_without_them() {
+        let round = round(Muzzle::FlashHider);
+        let shot = shot(&round, [0.0, 4.0, 0.0], [1.0, 0.0, 0.0], false);
+        let site = hall();
+        let rings = |between: &Between| {
+            let sum = |v: &Voice| -> f32 {
+                let gain = match v.into {
+                    Destination::Ears([left, _]) => left.1[1],
+                    Destination::Place(gains) => gains[1],
+                    _ => 0.0,
+                };
+                gain.powi(2) * v.wave.iter().map(|p| p * p).sum::<f32>()
+            };
+            let voices = voices(&shot, &site, between);
+            10.0 * voices.iter().skip(1).map(sum).sum::<f32>().log10()
+        };
+        let past = |shared| Between::Opening {
+            at: [0.0, 1.0, 0.0],
+            wide: 1.9,
+            tall: [None, None],
+            shared,
+        };
+        let free = rings(&Between::Nothing);
+        let [all, most, little] = [1.0, 0.96, 0.4].map(|shared| rings(&past(shared)) - free);
+        println!("{all} {most} {little}");
+        assert!(
+            all.abs() < 0.8 && most.abs() < 0.8 && little < -3.0,
+            "{all} {most} {little}"
+        );
+    }
+
     #[test]
     fn a_shot_in_a_hall_rings_out_of_its_door() {
         let round = round(Muzzle::FlashHider);
@@ -2528,6 +2586,7 @@ mod tests {
                 gun,
                 listener: [0.0; 3],
                 side: Side::Either,
+                same: 0.0,
             };
             door.lets_out_again(&office).unwrap()
         };
