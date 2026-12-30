@@ -1091,6 +1091,8 @@ struct Spot {
 /// round where it got to, as flat as there.
 struct Rough<'a> {
     seen: [Option<(Vec3, Vec3, &'a Hit)>; DIRECTIONS],
+    ways: [Vec3; DIRECTIONS],
+    met: [Option<Vec3>; DIRECTIONS],
 }
 
 impl<'a> Rough<'a> {
@@ -1099,7 +1101,11 @@ impl<'a> Rough<'a> {
         for (seen, (way, hit)) in seen.iter_mut().zip(around.even_hits()) {
             *seen = Some((along(hit.point, way, -hit.distance), way, hit));
         }
-        Self { seen }
+        Self {
+            seen,
+            ways: std::array::from_fn(direction),
+            met: std::array::from_fn(|i| around.hits[i].map(|hit| hit.point)),
+        }
     }
 
     fn spot(origin: Vec3, hit: &Hit, point: Vec3) -> Spot {
@@ -1142,7 +1148,23 @@ impl<'a> Rough<'a> {
         }
         let [on_it, past_it] = nearest.map(|(_, met)| met);
         let (origin, hit, point) = on_it.or(past_it)?;
-        Some(Self::spot(origin, hit, point))
+        (self.is_there(origin, hit, point)).then(|| Self::spot(origin, hit, point))
+    }
+
+    /// Whether what `hit` met goes on to `point`: of all rays that would have met
+    /// it, the one nearest to there did.
+    fn is_there(&self, origin: Vec3, hit: &Hit, point: Vec3) -> bool {
+        /// So far off it is still the same, m.
+        const FLAT: f32 = 0.3;
+        let over = -dot(sub(hit.point, origin), hit.normal);
+        let to = sub(point, origin);
+        let would_meet = |way: &Vec3| over < -dot(*way, hit.normal) * REACH;
+        let nearest = (self.ways.iter().enumerate())
+            .filter(|(_, way)| would_meet(way))
+            .max_by(|a, b| dot(*a.1, to).total_cmp(&dot(*b.1, to)));
+        nearest
+            .and_then(|(i, _)| self.met[i])
+            .is_some_and(|met| dot(sub(met, hit.point), hit.normal).abs() < FLAT)
     }
 }
 
@@ -1708,8 +1730,10 @@ impl<'a> Shockwaves<'a> {
         let past = (at - self.nearest) / self.off;
         let a_metre =
             Self::PLACES as f32 / ((last - first).max(1e-6) * self.off * (1.0 + past * past));
-        let aslant_squared = 1.0 - self.leans(at).powi(2);
-        2.0 * Self::ROUND as f32 * a_metre / (away * aslant_squared).max(0.01)
+        let ahead = self.leans(at);
+        // The bullet slows down, and each next place looks further ahead.
+        let spreads = 1.0 - ahead * ahead + away * ahead * shockwave::SPEED_LOST_PER_M as f32;
+        2.0 * Self::ROUND as f32 * a_metre / (away * spreads).max(0.01)
     }
 }
 
@@ -2869,6 +2893,40 @@ mod tests {
             println!("{name}: {mean:.1} dB, off by {off:.1} at most");
             assert!(off < 4.0, "{name}: {heard:.1?}");
         }
+    }
+
+    /// A quay that ends 5 m ahead sends back nothing of what is over the water beyond.
+    #[test]
+    fn ground_ends_where_no_ray_met_it() {
+        let ground = [None, None, None, None, None, Some(1.5)];
+        let round = round(Muzzle::Bare);
+        let mean = |ends: f32| -> [f32; 2] {
+            let mut sums = [0.0; 2];
+            for turn in (0..60).map(|i| i as f32 * 6f32.to_radians()) {
+                let way = [turn.cos(), turn.sin(), 0.0];
+                let mut around = boxed([0.0; 3], ground, Material::Concrete, Material::Concrete);
+                for hit in &mut around.hits {
+                    *hit = hit.filter(|hit| dot(hit.point, way) < ends);
+                }
+                let site = Site::new(around);
+                let shot = shot(&round, way.map(|x| 50.0 * x), way, false);
+                let of = [
+                    echoes(&shot, &listener(), &site, &WayIn::Free, false),
+                    off_the_bullet(&shot, &listener(), &site, &WayIn::Free),
+                ];
+                for (sum, echoes) in sums.iter_mut().zip(of) {
+                    *sum += echoes
+                        .gathered()
+                        .map(|(p, ..)| p.gains[0].powi(2))
+                        .sum::<f32>()
+                        / 60.0;
+                }
+            }
+            sums.map(|sum| 10.0 * (sum + 1e-9).log10())
+        };
+        let (whole, quay) = (mean(f32::MAX), mean(5.0));
+        println!("whole {whole:.1?}, quay {quay:.1?} dB");
+        assert!(quay[1] < whole[1] - 7.0, "{whole:?} {quay:?}");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::gas::RATE;
 
 /// Drag takes this share of a bullet's speed per metre at first (a G7
 /// coefficient near 0.2 for rifles; pistol bullets lose it faster).
-const SPEED_LOST_PER_M: f64 = 0.0011;
+pub const SPEED_LOST_PER_M: f64 = 0.0011;
 
 /// How strong a shock a bullet's outline makes for its bore and length:
 /// Whitham's integral over M855, M80, M33 and 115 grain 9 mm bullets gives

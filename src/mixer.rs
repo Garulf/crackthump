@@ -501,6 +501,10 @@ impl Mixer {
     /// first.
     pub fn play(&mut self, voice: impl Into<Playing>) {
         let coming = Coming(voice.into());
+        if !coming.0.voice.at.is_finite() {
+            self.discard(Spent::Wave(coming.0.voice.wave));
+            return;
+        }
         let room = if coming.0.loud < PLAIN {
             MOST_COMING - RESERVED
         } else {
@@ -530,6 +534,11 @@ impl Mixer {
         for due in &mut self.due {
             due.at += new as f64;
             due.within += count as f64;
+        }
+        // Taken up already, a few frames ahead.
+        let now = self.now as f64;
+        for playing in self.playing.iter_mut().filter(|p| p.voice.at >= now) {
+            playing.voice.at += new as f64;
         }
         let mut coming = std::mem::take(&mut self.coming).into_vec();
         for Coming(playing) in &mut coming {
@@ -572,6 +581,7 @@ impl Mixer {
         /// The first frames made of a wave are from before it.
         const AHEAD: f64 = (NEAR / 2) as f64 / PER_FRAME as f64;
         let strongest = (self.playing.iter().map(Playing::drowns)).fold(0.0, f32::max);
+        let mut least = None;
         while let Some(first) = self.coming.peek()
             && first.0.voice.at < end as f64 + AHEAD
         {
@@ -583,11 +593,17 @@ impl Mixer {
                     self.playing.push(faintest);
                     continue;
                 }
-                let least = (self.playing.iter_mut()).min_by(|a, b| a.loud.total_cmp(&b.loud));
-                if let Some(least) = least
-                    && least.loud < faintest.loud
-                {
-                    std::mem::swap(least, &mut faintest);
+                let playing = &mut self.playing;
+                let i = least.take().or_else(|| {
+                    let louds = playing.iter().map(|p| p.loud).enumerate();
+                    louds.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+                });
+                if let Some(i) = i {
+                    if playing[i].loud < faintest.loud {
+                        std::mem::swap(&mut playing[i], &mut faintest);
+                    } else {
+                        least = Some(i);
+                    }
                 }
             }
             self.discard(Spent::Wave(faintest.voice.wave));
@@ -706,7 +722,9 @@ impl Mixer {
         if !block.is_empty() {
             block.fill([0.0; 2]);
             self.send[..block.len()].fill(0.0);
-            self.take_up(self.now + block.len() as u64);
+            if !self.pace.fades() {
+                self.take_up(self.now + block.len() as u64);
+            }
             has_fine = self.playing.iter().any(|p| p.is_fine);
             if has_fine {
                 fine.fill([0.0; 2]);
@@ -1796,6 +1814,8 @@ mod tests {
     fn a_pause_swallows_nothing() {
         for (pace, due) in (0..2_000)
             .step_by(90)
+            .chain(118..124)
+            .chain(476..484)
             .flat_map(|due| [(1.0, due), (0.25, due)])
         {
             let mut mixer = Mixer::microphone();
@@ -1814,7 +1834,7 @@ mod tests {
             let first = out.iter().position(is_loud).unwrap();
             let long = (2_000.0 / pace) as usize;
             let next = first + long / 2 + out[first + long / 2..].iter().position(is_loud).unwrap();
-            let paused = if first < 480 && next > 480 {
+            let paused = if first < 960 && next > 960 {
                 19 * 480
             } else {
                 0

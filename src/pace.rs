@@ -102,6 +102,9 @@ impl Pace {
 
     /// From 1 down; at 0 the world stands still and is not heard.
     pub fn set(&mut self, pace: f32) {
+        if pace.is_nan() {
+            return;
+        }
         self.is_held = pace <= 0.0;
         if !self.is_held {
             self.glide.wanted = pace.clamp(SLOWEST, 1.0);
