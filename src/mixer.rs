@@ -404,6 +404,9 @@ pub struct Mixer {
     pace: Pace,
     /// Frames since the world stood still.
     still: usize,
+    /// What was put out last, and what of it falls yet, over how many frames.
+    last: [f32; 2],
+    falls: ([f32; 2], usize),
     /// `None` to put out the pressure itself, in pascals.
     ears: Option<Ears>,
     /// Waves and places finished with, to be dropped by another thread.
@@ -445,6 +448,8 @@ impl Mixer {
             fine: vec![[0.0; 2]; FINER * BLOCK],
             pace: Pace::new(BLOCK),
             still: 0,
+            last: [0.0; 2],
+            falls: ([0.0; 2], 0),
             ears: Some(Ears::new()),
             spent: Vec::with_capacity(MOST_SPENT),
         }
@@ -613,8 +618,25 @@ impl Mixer {
         }
     }
 
-    /// Drops all that is on its way and lets nothing ring on.
+    /// Frames that what is heard takes to be gone once hushed: 5 ms.
+    const FALL: usize = 240;
+
+    /// Drops all that is on its way and lets nothing ring on. What is heard at
+    /// that moment falls to nothing without a click.
     pub fn hush(&mut self) {
+        if self.ears.is_some() && self.falls.1 == 0 {
+            self.falls = (self.last, Self::FALL);
+        }
+        self.drop_all();
+    }
+
+    /// The same before another output takes over, which has heard nothing yet.
+    pub fn start_afresh(&mut self) {
+        (self.last, self.falls) = ([0.0; 2], ([0.0; 2], 0));
+        self.drop_all();
+    }
+
+    fn drop_all(&mut self) {
         self.due.clear();
         while let Some(Coming(playing)) = self.coming.pop() {
             self.discard(Spent::Wave(playing.voice.wave));
@@ -676,7 +698,20 @@ impl Mixer {
         }
     }
 
-    pub fn render(&mut self, mut out: &mut [[f32; 2]]) {
+    pub fn render(&mut self, out: &mut [[f32; 2]]) {
+        self.render_on(out);
+        let (from, left) = &mut self.falls;
+        for (frame, left) in out.iter_mut().zip((0..*left).rev()) {
+            let part = (left as f32 / Self::FALL as f32).powi(2);
+            *frame = std::array::from_fn(|side| frame[side] + part * from[side]);
+        }
+        *left = left.saturating_sub(out.len());
+        if let Some(last) = out.last() {
+            self.last = *last;
+        }
+    }
+
+    fn render_on(&mut self, mut out: &mut [[f32; 2]]) {
         let mut world = std::mem::take(&mut self.world);
         let mut fine = std::mem::take(&mut self.fine);
         while !out.is_empty() {
@@ -1771,7 +1806,39 @@ mod tests {
         mixer.hush();
         assert!(mixer.is_silent());
         mixer.render(&mut out);
-        assert!(out.iter().flatten().all(|x| *x == 0.0));
+        assert!(out[Mixer::FALL..].iter().flatten().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn hushed_in_slow_motion_it_does_not_click() {
+        let steepest = |hush: fn(&mut Mixer)| {
+            let mut mixer = Mixer::new();
+            mixer.set_pace(0.155);
+            let tone = |i: usize| (i as f32 * std::f32::consts::TAU * 200.0 / 48_000.0).sin();
+            let wave: Wave = (0..9_600).map(tone).collect::<Vec<_>>().into();
+            let into = Destination::Ears([(0.0, [1.0; 3]); 2]);
+            mixer.play(Voice {
+                wave,
+                at: 0.0,
+                into,
+            });
+            let mut out = vec![[0.0f32; 2]; 24_000];
+            // One block each, as the device asks for them.
+            let mut render = |mixer: &mut Mixer, from: usize, to: usize| {
+                out[from..to]
+                    .chunks_mut(480)
+                    .for_each(|block| mixer.render(block));
+            };
+            render(&mut mixer, 0, 12_240);
+            hush(&mut mixer);
+            render(&mut mixer, 12_240, 24_000);
+            assert!(out[12_239][0].abs() > 0.01, "{}", out[12_239][0]);
+            assert_eq!(out[23_999], [0.0; 2]);
+            let step = |w: &[[f32; 2]]| (w[1][0] - w[0][0]).abs();
+            out[12_000..].windows(2).map(step).fold(0.0, f32::max) / out[12_239][0].abs()
+        };
+        assert!(steepest(Mixer::hush) < 0.02);
+        assert!(steepest(Mixer::start_afresh) > 0.9);
     }
 
     /// The world slows down while a shot waits: it comes when it was to for the
