@@ -1033,7 +1033,7 @@ fn in_halls(muzzle: Muzzle, range: f32, heading: &'static str, source: &'static 
     // Rough walls smear every round differently.
     let rounds: [Round; 6] =
         std::array::from_fn(|_| Round::bake(&gun, muzzle, tuned, true, &mut rng));
-    let lean = Directivity::new(muzzle);
+    let lean = Directivity::new(muzzle, gun.cartridge.test_velocity);
     let flight = (range > 0.0).then(|| Flight::of(&gun, muzzle));
     let mut checks = vec![];
     let heard: Vec<_> = std::thread::scope(|scope| {
@@ -1161,7 +1161,7 @@ fn through_a_town() -> Part {
     let mut rng = Rng::new(5);
     let rounds: [Round; 2] =
         std::array::from_fn(|_| Round::bake(&gun, Muzzle::Bare, tuned, true, &mut rng));
-    let lean = Directivity::new(Muzzle::Bare);
+    let lean = Directivity::new(Muzzle::Bare, gun.cartridge.test_velocity);
     let metres = exact::metres(MUZZLE);
     let ahead = lean.towards(-MUZZLE[1] / metres as f32);
     let direct = (f64::from(ahead) / metres).powi(2);
@@ -1258,7 +1258,7 @@ fn out_of_a_door() -> Part {
             &mut Rng::new(40 + i as u64),
         )
     });
-    let lean = Directivity::new(Muzzle::Bare);
+    let lean = Directivity::new(Muzzle::Bare, gun.cartridge.test_velocity);
     let worn = Worn::of(&gun, Muzzle::Bare, YARDSTICK.into());
     let cases = [
         (
@@ -1387,7 +1387,7 @@ fn in_by_a_door() -> Part {
         let mut rng = Rng::new(60 + i as u64);
         Round::bake(&gun, Muzzle::Bare, tuned, true, &mut rng)
     });
-    let lean = Directivity::new(Muzzle::Bare);
+    let lean = Directivity::new(Muzzle::Bare, gun.cartridge.test_velocity);
     let worn = Worn::of(&gun, Muzzle::Bare, YARDSTICK.into());
     let office = [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some);
     let hall = [9.0, 11.0, 14.0, 6.0, 4.0, 1.6].map(Some);
@@ -1574,7 +1574,7 @@ fn heard_inside(
 fn averaged(rounds: &[&Round], heard: impl Fn(&Round, u64) -> Vec<[f64; 3]>) -> Vec<[f64; 3]> {
     let gun = sample(M4, 368.0, Muzzle::Bare);
     let nowhere = Site::new(Surroundings::OPEN);
-    let lean = f64::from(Directivity::new(Muzzle::Bare).towards(-1.0) / YARDSTICK).powi(2);
+    let lean = f64::from(Directivity::new(Muzzle::Bare, gun.cartridge.test_velocity).towards(-1.0) / YARDSTICK).powi(2);
     let mut mean = vec![[0.0f64; 3]; (1.0 / BIN) as usize];
     for (&round, seed) in rounds.iter().zip(6..) {
         let near = Shot {

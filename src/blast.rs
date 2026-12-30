@@ -38,7 +38,7 @@ pub fn fire(gun: &Gun, muzzle: Muzzle, tuned: Burn, fouled: bool, rng: &mut Rng)
     };
     let c = gun.cartridge;
     let exit = burn(c, gun.barrel, tuned, spread);
-    let directivity = Directivity::new(muzzle);
+    let directivity = Directivity::new(muzzle, exit.velocity);
     let can = (muzzle == Muzzle::Suppressor).then(|| can_for(c));
     let tube = Tube {
         bore: c.bore,
@@ -134,7 +134,7 @@ fn trim(wave: &mut Vec<f32>) {
 
 /// How the blast leans to where the gas went (Fansler's moving-source form).
 /// Solved on a grid of rings around the bore, the blasts of six guns lean
-/// this way at every pitch from 400 Hz to 11 kHz.
+/// alike at every pitch from 400 Hz to 11 kHz.
 #[derive(Clone, Copy, Debug)]
 pub struct Directivity {
     momentum: f64,
@@ -143,12 +143,17 @@ pub struct Directivity {
 }
 
 impl Directivity {
-    /// Of the energy each way in the six solutions. Rifles measured in the
-    /// field lean by 0.70 to 0.73, <https://www.montana.edu/rmaher/publications/maher_aesconf_0610_1-6.pdf>.
-    const BARE_MOMENTUM: f64 = 0.72;
+    /// The gas comes out as fast as the bullet, and carries the blast along the
+    /// more for it. Fitted to six guns in the field at eight angles each, which
+    /// it leaves within 0.4 to 1.2 dB, a .45 at 0.5 and a .223 at 0.73:
+    /// <https://www.montana.edu/rmaher/publications/maher_aesconf_0610_1-6.pdf>.
+    const FASTEST_MOMENTUM: f64 = 0.74;
+    const CARRIED_AT: f64 = 230.0;
 
-    pub fn new(muzzle: Muzzle) -> Self {
-        let momentum = Self::BARE_MOMENTUM * (1.0 - muzzle.momentum_taken());
+    /// `velocity` is the bullet's at the muzzle, m/s.
+    pub fn new(muzzle: Muzzle, velocity: f64) -> Self {
+        let bare = Self::FASTEST_MOMENTUM * (1.0 - (-velocity / Self::CARRIED_AT).exp());
+        let momentum = bare * (1.0 - muzzle.momentum_taken());
         const STEPS: i32 = 64;
         let mean = |power: i32| {
             (0..STEPS)
@@ -305,7 +310,7 @@ mod tests {
     #[test]
     fn a_muzzle_sends_out_as_much_as_an_even_one() {
         for muzzle in [Muzzle::Bare, Muzzle::Brake, Muzzle::Suppressor] {
-            let beam = Directivity::new(muzzle);
+            let beam = Directivity::new(muzzle, 900.0);
             let energy: f32 = (0..1000)
                 .map(|i| beam.towards((i as f32 + 0.5) / 500.0 - 1.0).powi(2))
                 .sum();
@@ -317,9 +322,29 @@ mod tests {
     #[test]
     fn a_bare_muzzle_is_loudest_ahead_and_a_brake_behind() {
         let db = |d: Directivity| 20.0 * (d.towards(1.0) / d.towards(-1.0)).log10();
-        let bare = db(Directivity::new(Muzzle::Bare));
+        let bare = db(Directivity::new(Muzzle::Bare, 900.0));
         assert!((12.0..22.0).contains(&bare), "{bare}");
-        assert!(db(Directivity::new(Muzzle::Brake)) < 0.0);
+        assert!(db(Directivity::new(Muzzle::Brake, 900.0)) < 0.0);
+    }
+
+    /// In the field an 870 with 00 buck is 1.7 to 2.2 dB louder behind the shooter
+    /// than a Glock, and 2.8 to 5.1 ahead.
+    #[test]
+    fn a_shotgun_is_louder_than_a_pistol_all_round() {
+        let level = |model: &str, degrees: f32| {
+            let gun = GUNS.iter().find(|g| g.model == model).unwrap();
+            let shots = (1..5).map(|seed| {
+                let mut rng = Rng::new(seed);
+                let shot = fire(gun, gun.muzzle, calibrate(gun.cartridge), false, &mut rng);
+                let lean = shot.directivity.towards(degrees.to_radians().cos());
+                shot.wave.iter().map(|p| (p * lean).powi(2)).sum::<f32>()
+            });
+            10.0 * (shots.sum::<f32>() / 4.0).log10()
+        };
+        for degrees in [0.0, 90.0, 135.0] {
+            let louder = level("Remington 870", degrees) - level("Glock 17", degrees);
+            assert!((1.0..6.0).contains(&louder), "{louder} dB at {degrees}");
+        }
     }
 
     /// Published reductions of full-size cans run from 25 to 35 dB; the first

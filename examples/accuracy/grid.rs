@@ -19,6 +19,13 @@ pub struct Solved {
     pub around: [f64; 6],
 }
 
+/// The load that was solved for.
+const SLOWER_BUCKSHOT: Cartridge = Cartridge {
+    test_barrel: 0.457,
+    test_velocity: 365.0,
+    ..cartridge::GAUGE12
+};
+
 pub const BANDS: [(f64, f64); 3] = [(400.0, 800.0), (1000.0, 2200.0), (5600.0, 11_000.0)];
 pub const DEGREES: [f64; 6] = [8.0, 30.0, 60.0, 90.0, 120.0, 150.0];
 
@@ -57,7 +64,7 @@ pub const SOLVED: [Solved; 6] = [
     },
     Solved {
         name: "12 gauge, 470 mm",
-        cartridge: &cartridge::GAUGE12,
+        cartridge: &SLOWER_BUCKSHOT,
         barrel: 0.47,
         peak: 165.9,
         exposure: [91.4, 88.9, 75.2],

@@ -129,5 +129,5 @@ loads! {
     CREEDMOOR65: "6.5 mm Creedmoor" RIFLE bore 6.7 bullet 9.07 g 34.5 mm charge 2.72 g in 3.10 cc from 37.3 mm peak 420.0 MPa barrel 610.0 mm velocity 825.0;
     LAPUA338: ".338 Lapua Magnum" RIFLE bore 8.6 bullet 16.2 g 44.0 mm charge 5.90 g in 6.40 cc from 49.5 mm peak 420.0 MPa barrel 686.0 mm velocity 905.0;
     BMG50: ".50 BMG" RIFLE bore 12.95 bullet 42.8 g 58.0 mm charge 15.2 g in 16.8 cc from 80.0 mm peak 372.0 MPa barrel 1143.0 mm velocity 887.0;
-    GAUGE12: "12 gauge 00 buck" SHOT bore 18.5 bullet 37.0 g 0.0 mm charge 2.10 g in 3.60 cc from 20.0 mm peak 79.0 MPa barrel 457.0 mm velocity 365.0;
+    GAUGE12: "12 gauge 00 buck" SHOT bore 18.5 bullet 37.0 g 0.0 mm charge 2.10 g in 3.60 cc from 20.0 mm peak 79.0 MPa barrel 762.0 mm velocity 404.0;
 }
