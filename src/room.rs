@@ -205,9 +205,12 @@ impl Room {
         let mut rng = Rng::new(1);
         let (mut rays, mut bounces) = (0, 0);
         while bounces < ENOUGH_BOUNCES && rays < MOST_HANDFULS * HANDFUL {
+            // From here on each batch sets out from other points and other ways: the
+            // same few narrow ways would find the listener each time, or never.
+            let batch = rays.saturating_sub(FOLLOWED) / HANDFUL;
             for ray in 0..HANDFUL {
-                let from = view.beside(ray);
-                let way = evenly(ray, &mut rng);
+                let from = view.beside(ray + batch);
+                let way = evenly(ray, batch, &mut rng);
                 let noted = (rays < FOLLOWED).then_some(&mut spread);
                 bounces += follow(view, from, way, &mut heard, noted, &mut rng);
             }
@@ -541,9 +544,9 @@ fn follow(
     bounces
 }
 
-fn evenly(ray: usize, rng: &mut Rng) -> Vec3 {
+fn evenly(ray: usize, batch: usize, rng: &mut Rng) -> Vec3 {
     let z = 1.0 - 2.0 * (ray as f32 + rng.unit()) / HANDFUL as f32;
-    round(z, ray as f32 * 2.399_963_2)
+    round(z, (ray + batch) as f32 * 2.399_963_2)
 }
 
 /// Any direction, all as likely.
