@@ -65,7 +65,8 @@ and travel, weight. The sound follows from those.
 3. `shockwave` works out the N-wave the bullet drags along while it is supersonic.
 4. `action` adds the slide or bolt hitting its stops, for the shooter's own gun.
 5. `acoustics` and `room` take all of that through the world: spreading, air absorption, reflections, diffraction
-   round edges, walls that let some sound through, and the reverberation of the place.
+   round edges, walls that let some sound through, the reverberation of the place, and that of the room a hidden
+   gun is in, heard through its door.
 6. `mixer` plays it in stereo with a model of what loud sound does to an ear, since no speaker can play 165 dB.
 
 Every round is burnt with its own small differences in powder and pressure, so no two shots in a burst are the same.
@@ -73,14 +74,14 @@ Every round is burnt with its own small differences in powder and pressure, so n
 ### What it costs
 
 Solving a barrel takes about 0.1 to 0.5 s, so bake a handful of rounds per gun ahead of time and pick from them.
-After that a shot takes 15 microseconds to compose. In a firefight of 232 shots, mixing took 1.6 % of one core of an
+After that a shot takes 16 microseconds to compose. In a firefight of 232 shots, mixing took 1.8 % of one core of an
 Apple M1. `cargo test --release -- --ignored --nocapture` measures it on your machine.
 
 ## Is it accurate?
 
 `cargo run --release --example accuracy` holds the simulation against published measurements and exact solutions, and
-prints the source of each. 337 of 356 comparisons are within their limits. It exits with an error because of the
-other 19, which I left in rather than widen the limits:
+prints the source of each. 360 of 380 comparisons are within their limits. It exits with an error because of the
+other 20, which I left in rather than widen the limits:
 
 - Revolvers and .45 pistols come out 3 to 5 dB too quiet to the side and rear. The gap between a revolver's
   cylinder and barrel isn't modelled.
@@ -89,6 +90,7 @@ other 19, which I left in rather than widen the limits:
 - An M16A4 is 4 dB too quiet at 3.67 m on average. Two studies of that rifle differ by about as much.
 - Single shots of a .308 bolt action vary less than real ones do.
 - 6 mm glass blocks 5 to 6 dB too much at two frequencies.
+- From 25 m outside a bare concrete hall, the last of its bass echo is 5 dB too quiet.
 - One .22 angle and one short-barrel pressure are just outside.
 
 Two things are fitted to data. Each powder's burn rate is set so that the cartridge reaches its published pressure

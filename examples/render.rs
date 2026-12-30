@@ -237,6 +237,7 @@ fn render(take: &Take) -> Vec<[f32; 2]> {
                 range: 400.0,
                 own,
                 at: time * f64::from(OUTPUT_RATE),
+                around: None,
             };
             compose(&shot, &listener, &site, &burst.between, &mut rng, |v| {
                 voices.push(v)

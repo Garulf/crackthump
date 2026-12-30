@@ -30,6 +30,9 @@ pub enum Destination {
     Ears([(f32, [f32; 3]); 2]),
     /// The reverberation of the place.
     Place([f32; 3]),
+    /// That of the place the gun is in, heard from outside it: how strongly
+    /// it is set ringing for the listener, and each ear's share of it.
+    Beyond([f32; 3], [[f32; 3]; 2]),
 }
 
 /// Where the filters of a [`Crossover`] stand.
@@ -115,7 +118,10 @@ pub struct Mixer {
     playing: Vec<Playing>,
     /// The place the listener is in, last; the ones they left ring out.
     places: Vec<Place>,
+    /// The same of the places heard from outside.
+    beyond: Vec<Beyond>,
     send: Vec<f32>,
+    send_beyond: Vec<f32>,
     /// `None` to put out the pressure itself, in pascals.
     ears: Option<Ears>,
     /// Waves and places finished with, to be dropped by another thread.
@@ -140,7 +146,9 @@ impl Mixer {
             crossover: Crossover::at(f64::from(OUTPUT_RATE)),
             playing: Vec::with_capacity(MOST_VOICES),
             places: Vec::with_capacity(PLACES + 1),
+            beyond: Vec::with_capacity(PLACES + 1),
             send: vec![0.0; BLOCK],
+            send_beyond: vec![0.0; BLOCK],
             ears: Some(Ears::new()),
             spent: Vec::with_capacity(4 * MOST_VOICES),
         }
@@ -161,7 +169,9 @@ impl Mixer {
 
     /// Whether anything is left to hear.
     pub fn is_silent(&self) -> bool {
-        self.playing.is_empty() && self.places.iter().all(|p| p.asleep)
+        self.playing.is_empty()
+            && self.places.iter().all(|p| p.asleep)
+            && self.beyond.iter().all(|b| b.place.asleep)
     }
 
     /// Takes a voice unless there are too many already.
@@ -170,6 +180,10 @@ impl Mixer {
         match &mut voice.into {
             Destination::Ears(ears) => ears.iter_mut().for_each(|(_, gains)| fit(gains)),
             Destination::Place(gains) => fit(gains),
+            Destination::Beyond(gains, ears) => {
+                fit(gains);
+                ears.iter_mut().for_each(fit);
+            }
         }
         if self.playing.len() < MOST_VOICES {
             self.playing.push(Playing {
@@ -190,6 +204,16 @@ impl Mixer {
         self.places.push(place);
     }
 
+    /// The place guns are heard in from outside from now on; the last one goes
+    /// on ringing.
+    pub fn enter_beyond(&mut self, place: Place) {
+        if self.beyond.len() == PLACES {
+            let left = self.beyond.remove(0);
+            self.discard(Spent::Place(left.place));
+        }
+        self.beyond.push(Beyond::new(place));
+    }
+
     fn discard(&mut self, spent: Spent) {
         // Full only if nobody collects; dropping here is then the lesser evil.
         if self.spent.len() < self.spent.capacity() {
@@ -201,8 +225,18 @@ impl Mixer {
         for block in out.chunks_mut(BLOCK) {
             block.fill([0.0; 2]);
             self.send[..block.len()].fill(0.0);
+            self.send_beyond[..block.len()].fill(0.0);
             for playing in &mut self.playing {
-                playing.add(self.now, &self.crossover, block, &mut self.send);
+                let send = if let Destination::Beyond(_, ears) = playing.voice.into {
+                    let arrived = playing.voice.at < (self.now + block.len() as u64) as f64;
+                    if let (true, Some(beyond)) = (arrived, self.beyond.last_mut()) {
+                        beyond.towards = ears;
+                    }
+                    &mut self.send_beyond
+                } else {
+                    &mut self.send
+                };
+                playing.add(self.now, &self.crossover, block, send);
             }
             let end = self.now + block.len() as u64;
             let mut i = 0;
@@ -217,6 +251,11 @@ impl Mixer {
             let newest = self.places.len().wrapping_sub(1);
             for (i, place) in self.places.iter_mut().enumerate() {
                 place.add((i == newest).then_some(&self.send[..block.len()]), block);
+            }
+            let newest = self.beyond.len().wrapping_sub(1);
+            for (i, beyond) in self.beyond.iter_mut().enumerate() {
+                let send = (i == newest).then_some(&self.send_beyond[..block.len()]);
+                beyond.add(send, &self.crossover, block);
             }
             if let Some(ears) = &mut self.ears {
                 ears.hear(block);
@@ -251,7 +290,7 @@ impl Playing {
                     });
                 }
             }
-            Destination::Place(gains) => {
+            Destination::Place(gains) | Destination::Beyond(gains, _) => {
                 read(wave, begin, block.len(), |i, x| {
                     send[i] += crossover.weigh(&mut bands[0], x, gains)
                 });
@@ -306,6 +345,47 @@ pub struct Place {
     sent: Bands,
     energy: f32,
     asleep: bool,
+}
+
+/// A place heard from outside, as from where its sound gets out.
+struct Beyond {
+    place: Place,
+    /// Each ear's gains, and those of the shot heard last, which they follow.
+    ears: [[f32; 3]; 2],
+    towards: [[f32; 3]; 2],
+    bands: [Bands; 2],
+}
+
+impl Beyond {
+    fn new(place: Place) -> Self {
+        Self {
+            place,
+            ears: [[0.0; 3]; 2],
+            towards: [[0.0; 3]; 2],
+            bands: [Bands::default(); 2],
+        }
+    }
+
+    fn add(&mut self, send: Option<&[f32]>, crossover: &Crossover, block: &mut [[f32; 2]]) {
+        /// Of the way to new gains, a block.
+        const FOLLOWS: f32 = 0.2;
+        if self.place.asleep {
+            self.ears = self.towards;
+        }
+        for (now, wanted) in (self.ears.iter_mut().flatten()).zip(self.towards.iter().flatten()) {
+            *now += FOLLOWS * (wanted - *now);
+        }
+        let mut heard = [[0.0; 2]; BLOCK];
+        self.place.add(send, &mut heard[..block.len()]);
+        if self.place.asleep {
+            return;
+        }
+        for (frame, heard) in block.iter_mut().zip(heard) {
+            for ear in 0..2 {
+                frame[ear] += crossover.weigh(&mut self.bands[ear], heard[ear], self.ears[ear]);
+            }
+        }
+    }
 }
 
 struct Line {

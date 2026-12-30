@@ -131,23 +131,95 @@ pub fn traced(hall: &Hall, gun: Vec3, aim: Vec3, lean: &Directivity) -> Vec<[f64
             if f64::from(gone / sound) > BIN * BINS as f64 {
                 break;
             }
-            let material = if wall == 5 { hall.floor } else { hall.material };
-            let surface = material.surface();
-            for (e, a) in energy.iter_mut().zip(surface.absorption) {
-                *e *= 1.0 - (a + FITTINGS).min(1.0);
-            }
             at = along(at, way, distance * 0.9999);
-            let (axis, out) = (wall / 2, if wall % 2 == 0 { 1.0 } else { -1.0 });
-            if rng.unit() < surface.scatter {
-                let mut normal = [0.0; 3];
-                normal[axis] = -out;
-                way = unit(along(anywhere(&mut rng), normal, 1.0));
-            } else {
-                way[axis] = -way[axis];
-            }
+            bounce(hall, wall, &mut way, &mut energy, &mut rng);
         }
     }
     heard
+}
+
+/// A door in the wall towards -y, as wide and as high as this, m.
+pub struct Door {
+    pub middle: Vec3,
+    pub wide: f32,
+    pub high: f32,
+}
+
+/// The same for listeners outside a hall, on average over all of them. The
+/// walls are given from the gun.
+pub fn traced_out(
+    hall: &Hall,
+    door: &Door,
+    gun: Vec3,
+    aim: Vec3,
+    lean: &Directivity,
+    ears: &[Vec3],
+) -> Vec<[f64; 3]> {
+    const RAYS: usize = 3_000_000;
+    const EAR: f32 = 0.7;
+    const TOWARDS_US: usize = 3;
+    let sound = air::SOUND_SPEED as f32;
+    let volume = 4.0 / 3.0 * std::f32::consts::PI * EAR.powi(3);
+    let air_loss = air::BANDS_HZ.map(|f| air::absorption_db_per_m(f) as f32 / 4.343);
+    let mut rng = Rng::new(78);
+    let mut heard = vec![[0.0f64; 3]; BINS];
+    for _ in 0..RAYS {
+        let mut at = [0.0; 3];
+        let mut way = anywhere(&mut rng);
+        let mut energy =
+            [4.0 * std::f32::consts::PI * lean.towards(dot(way, aim)).powi(2) / RAYS as f32; 3];
+        let mut gone = 0.0f32;
+        while let Some((distance, wall)) = next_wall(&hall.walls, at, way) {
+            let point = along(at, way, distance);
+            let off = sub(along(gun, point, 1.0), door.middle);
+            if wall == TOWARDS_US
+                && 2.0 * off[0].abs() < door.wide
+                && 2.0 * off[2].abs() < door.high
+            {
+                for ear in ears {
+                    let from = sub(along(gun, at, 1.0), *ear);
+                    let nearest = -dot(from, way);
+                    let past = length(along(from, way, nearest));
+                    if past >= EAR || nearest <= distance {
+                        continue;
+                    }
+                    let whole = gone + nearest;
+                    let chord = 2.0 * (EAR * EAR - past * past).sqrt();
+                    let weight = chord / (volume * ears.len() as f32);
+                    if let Some(bin) = heard.get_mut((f64::from(whole / sound) / BIN) as usize) {
+                        for (b, sum) in bin.iter_mut().enumerate() {
+                            *sum += f64::from(energy[b] * (-air_loss[b] * whole).exp() * weight);
+                        }
+                    }
+                }
+                break;
+            }
+            gone += distance;
+            if f64::from(gone / sound) > BIN * BINS as f64 {
+                break;
+            }
+            bounce(hall, wall, &mut way, &mut energy, &mut rng);
+            at = along(at, sub(point, at), 0.9999);
+        }
+    }
+    heard
+}
+
+/// Turns a ray round at a wall and takes what the wall keeps.
+fn bounce(hall: &Hall, wall: usize, way: &mut Vec3, energy: &mut [f32; 3], rng: &mut Rng) {
+    let material = if wall == 5 { hall.floor } else { hall.material };
+    let surface = material.surface();
+    for (e, a) in energy.iter_mut().zip(surface.absorption) {
+        *e *= 1.0 - (a + FITTINGS).min(1.0);
+    }
+    let (axis, out) = (wall / 2, if wall.is_multiple_of(2) { 1.0 } else { -1.0 });
+    if rng.unit() < surface.scatter {
+        let mut normal = [0.0; 3];
+        normal[axis] = -out;
+        *way = unit(along(anywhere(rng), normal, 1.0));
+    } else {
+        way[axis] = -way[axis];
+    }
 }
 
 fn anywhere(rng: &mut Rng) -> Vec3 {

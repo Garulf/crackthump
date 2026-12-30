@@ -10,7 +10,7 @@ use crackthump::rng::Rng;
 use crackthump::scene::{Listener, Round, Shot, Site, compose};
 
 /// A firefight: the listener and three others all firing full automatic in a
-/// street for four seconds.
+/// street for four seconds, one of them in a room round a corner.
 #[test]
 #[ignore = "a benchmark"]
 fn a_firefight() {
@@ -38,8 +38,17 @@ fn a_firefight() {
         right: [1.0, 0.0, 0.0],
         ahead: [0.0, 1.0, 0.0],
     };
+    let walls = [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some);
+    let theirs = Site::new(boxed([0.0; 3], walls, Material::Plaster, Material::Wood));
+    let hidden = Between::Wall {
+        around: Some([4.0, 48.0, 0.0]),
+        shared: 0.05,
+        thickness: 0.2,
+        material: Material::Brick,
+    };
     let mut mixer = Mixer::new();
     mixer.enter(Place::new(&site.room));
+    mixer.enter_beyond(Place::new(&theirs.room));
     let (mut composing, mut mixing, mut worst, mut shots, mut voices) = (0.0, 0.0, 0.0f64, 0, 0);
     const SECONDS: usize = 4;
     let mut block = [[0.0f32; 2]; 480];
@@ -49,6 +58,11 @@ fn a_firefight() {
                 let muzzle = [shooter as f32 * 2.0, 0.8 + 25.0 * shooter as f32, -0.1];
                 let at = (mixer.now() + 480) as f64;
                 let round = &rounds[rng.below(4)];
+                let (between, around) = if shooter == 3 {
+                    (hidden, Some(&theirs))
+                } else {
+                    (Between::Nothing, None)
+                };
                 let shot = Shot {
                     gun,
                     round,
@@ -57,9 +71,10 @@ fn a_firefight() {
                     range: 300.0,
                     own: shooter == 0,
                     at,
+                    around,
                 };
                 let start = Instant::now();
-                compose(&shot, &listener, &site, &Between::Nothing, &mut rng, |v| {
+                compose(&shot, &listener, &site, &between, &mut rng, |v| {
                     voices += 1;
                     mixer.play(v);
                 });
