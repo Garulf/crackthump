@@ -74,15 +74,15 @@ Every round is burnt with its own small differences in powder and pressure, so n
 ### What it costs
 
 Solving a barrel takes about 0.1 to 0.5 s, so bake a handful of rounds per gun ahead of time and pick from them.
-After that a shot takes about 0.17 ms to compose, off the audio thread. In a firefight of 232 shots, mixing took 3.2 %
-of one core of an Apple M1, and the worst 10 ms of sound took 0.36 ms. `cargo test --release -- --ignored --nocapture` measures it on your machine.
+After that a shot takes about 0.08 ms to compose, off the audio thread. In a firefight of 232 shots, mixing took 3.2 %
+of one core of an Apple M1, and the worst 10 ms of sound took 0.4 ms. `cargo test --release -- --ignored --nocapture` measures it on your machine.
 
 ## Is it accurate?
 
 `cargo run --release --example accuracy` holds the simulation against published measurements and exact solutions, and
-prints the source of each. 600 of 627 comparisons are within their limits. 289 of them hold rooms, streets and doors
+prints the source of each. 603 of 627 comparisons are within their limits. 289 of them hold rooms, streets and doors
 against rays traced through the same place, and in 23 the reference is my own formula, to test what the player makes of
-it; the tool says so. It exits with an error because of the other 27, which I left in rather than widen the limits:
+it; the tool says so. It exits with an error because of the other 24, which I left in rather than widen the limits:
 
 - Revolvers and .45 pistols come out 3 to 5 dB too quiet to the side and rear. The gap between a revolver's
   cylinder and barrel isn't modelled.
@@ -90,9 +90,8 @@ it; the tool says so. It exits with an error because of the other 27, which I le
 - An M16A4 is 4 dB too quiet at 3.67 m on average. Two studies of that rifle differ by about as much.
 - Single shots of a .308 bolt action vary less than real ones do.
 - 6 mm glass blocks 5 to 6 dB too much at two frequencies.
-- A gun 60 m down a tunnel or 80 m down a street rings 3 to 4 dB too loud at the end.
-- Behind a suppressed gun in a street, the last of the bullet's echo is 4 dB too quiet. A bedroom and a garage are off
-  by a little over 3 dB in one band each.
+- A suppressed gun in a street rings 4 to 6 dB too loud in five of its time and frequency bands.
+- Walking past the gaps of a street, the echoes jump by up to 6.4 dB from one step to the next. My limit is 6.
 - One .22 angle and one short-barrel pressure are just outside.
 
 Two things are fitted to data. Each powder's burn rate is set so that the cartridge reaches its published pressure
