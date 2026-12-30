@@ -134,19 +134,18 @@ Every round is burnt with its own small differences in powder and pressure, so n
 ### What it costs
 
 Solving a barrel takes about 0.1 to 0.5 s, so bake a handful of rounds per gun ahead of time and pick from them.
-After that a shot takes 16 microseconds to compose. In a firefight of 232 shots, mixing took 1.8 % of one core of an
+After that a shot takes 20 microseconds to compose. In a firefight of 232 shots, mixing took 1.9 % of one core of an
 Apple M1. `cargo test --release -- --ignored --nocapture` measures it on your machine.
 
 ## Is it accurate?
 
 `cargo run --release --example accuracy` holds the simulation against published measurements and exact solutions, and
-prints the source of each. 360 of 380 comparisons are within their limits. It exits with an error because of the
-other 20, which I left in rather than widen the limits:
+prints the source of each. 361 of 380 comparisons are within their limits. It exits with an error because of the
+other 19, which I left in rather than widen the limits:
 
 - Revolvers and .45 pistols come out 3 to 5 dB too quiet to the side and rear. The gap between a revolver's
   cylinder and barrel isn't modelled.
 - A 12 gauge is 3 to 4 dB too quiet at some angles.
-- A suppressor on a .308 takes off 21 dB where 26 dB was measured.
 - An M16A4 is 4 dB too quiet at 3.67 m on average. Two studies of that rifle differ by about as much.
 - Single shots of a .308 bolt action vary less than real ones do.
 - 6 mm glass blocks 5 to 6 dB too much at two frequencies.
