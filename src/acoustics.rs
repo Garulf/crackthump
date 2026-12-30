@@ -35,10 +35,10 @@ pub fn length(a: Vec3) -> f32 {
     dot(a, a).sqrt()
 }
 
-/// `a` at length 1; straight up when it has none.
+/// `a` at length 1; straight up when it has none, or none that can be told.
 pub fn unit(a: Vec3) -> Vec3 {
     let l = length(a);
-    if l > 1e-6 {
+    if (1e-6..f32::INFINITY).contains(&l) {
         a.map(|x| x / l)
     } else {
         [0.0, 0.0, 1.0]
@@ -611,6 +611,14 @@ pub fn boxed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_points_nowhere_points_up() {
+        for odd in [[0.0; 3], [f32::NAN, 0.0, 1.0], [f32::INFINITY, 0.0, 1.0]] {
+            assert_eq!(unit(odd), [0.0, 0.0, 1.0], "{odd:?}");
+        }
+        assert_eq!(unit([0.0, -4.0, 0.0]), [0.0, -1.0, 0.0]);
+    }
 
     /// Against the Fresnel integral over both openings at once, over that over
     /// each of them, dB: over two edges, and over one and under the next.
