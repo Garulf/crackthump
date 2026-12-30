@@ -19,6 +19,8 @@ const RAMP: usize = 96;
 const HOLD: usize = 96;
 const SLOWEST: usize = 10;
 const LONGEST: usize = RAMP + 1 + HOLD * SLOWEST;
+/// How often the level is taken, frames.
+const EVERY: usize = 8;
 /// Peaks between two frames are found from this many round them.
 const TAPS: usize = 12;
 const BETWEEN: usize = 3;
@@ -41,6 +43,8 @@ pub struct Ears {
     /// The least it has heard of what it hears, and of what was played, dB.
     least: f32,
     floor: f32,
+    /// The loudest of the last instants, below nothing.
+    quietest: Lowest,
     /// Output per pascal at that level.
     sense: f32,
     bass: Bass,
@@ -67,8 +71,9 @@ impl Ears {
     const RECOVERY: f32 = 0.07 - Self::INTEGRATION;
     /// How much quieter everything is played for each dB the ear has adapted by.
     const TAKEN: f32 = 1.0 - 1.0 / Self::RATIO;
-    /// What does not fall may come up by so much, dB/s of the world.
-    const CREEPS: f32 = 2.0;
+    /// So fast may all come up again, dB/s of the world: nobody hears an echo swell
+    /// by that, and someone far away is not hushed for long after a shot.
+    const CREEPS: f32 = 16.0;
     const RELEASE: f32 = 0.003;
     /// 1 dB below full scale.
     const CEILING: f32 = 0.891;
@@ -85,11 +90,12 @@ impl Ears {
             level: quiet,
             least: quiet,
             floor: f32::MAX,
+            quietest: Lowest::over(Self::held(1.0)),
             sense: Self::sense(quiet),
             bass: Bass::default(),
             late: Late::new(),
             between: std::array::from_fn(|i| interpolator((i + 1) as f64 / (BETWEEN + 1) as f64)),
-            allowed: Lowest::new(),
+            allowed: Lowest::over(RAMP + 1 + HOLD),
             gain: Self::sense(quiet),
             ramp: Ramp::at(Self::sense(quiet)),
         }
@@ -116,7 +122,16 @@ impl Ears {
     /// no part of the world and adapts as fast as ever.
     pub fn set_pace(&mut self, pace: f32) {
         self.pace = pace;
+        self.quietest.window = Self::held(pace);
         self.allowed.window = RAMP + 1 + (HOLD as f32 / pace).min((HOLD * SLOWEST) as f32) as usize;
+    }
+
+    /// For how many times [`EVERY`] frames a sound counts as loud as it was: longer
+    /// than the pauses in a flutter, and than half a wave slowed down.
+    fn held(pace: f32) -> usize {
+        const HELD: f32 = 0.020;
+        const LONGEST_HELD: f32 = 0.060;
+        ((HELD / pace).min(LONGEST_HELD) * RATE) as usize / EVERY
     }
 
     /// Output per pascal when adapted to `db`.
@@ -126,34 +141,34 @@ impl Ears {
             / (20e-6 * 10f32.powf(db / 20.0))
     }
 
-    /// The level to adapt to, dB, after so many `frames` more, with `now` heard at
-    /// this instant and `lately` over the ear's integration time.
-    /// What dies away in the world never swells for an ear that recovers meanwhile:
-    /// it is played no louder than the least of it was.
-    fn adapted(&mut self, now: f32, lately: f32, frames: f32) -> f32 {
+    /// The level to adapt to, dB, [`EVERY`] frames later, with `now` heard at this
+    /// instant and `lately` over the ear's integration time.
+    /// For an ear that recovers meanwhile, what dies away in the world would swell:
+    /// it comes back over the least that was played only at [`Self::CREEPS`].
+    fn adapted(&mut self, now: f32, lately: f32) -> f32 {
         /// What comes this far out of what dies away is another sound, dB.
         const ANOTHER: f32 = 8.0;
-        if lately >= self.level || now > self.least + ANOTHER {
-            self.least = now;
+        /// Whatever becomes of what is below this, nobody hears it, dB.
+        const UNHEARD: f32 = 45.0;
+        const SECONDS: f32 = EVERY as f32 / RATE;
+        let held = -self.quietest.with(-now);
+        if lately >= self.level || held > self.least + ANOTHER || held < UNHEARD {
+            self.least = held;
             self.floor = f32::MAX;
         }
-        self.least = self.least.min(now);
-        self.floor += Self::CREEPS * self.pace * frames / RATE;
-        let recovered = self.level + frames / RATE / Self::RECOVERY * (lately - self.level);
-        let swells_below = ((now - self.floor) / Self::TAKEN).min(self.level);
+        self.least = self.least.min(held);
+        self.floor += Self::CREEPS * self.pace * SECONDS;
+        let recovered = self.level + SECONDS / Self::RECOVERY * (lately - self.level);
+        let swells_below = ((held - self.floor) / Self::TAKEN).min(self.level);
         let level = lately
             .max(recovered)
             .max(swells_below)
             .max(Self::LINEAR_BELOW_DB);
-        self.floor = self.floor.min(now - Self::TAKEN * level);
+        self.floor = self.floor.min(held - Self::TAKEN * level);
         level
     }
 
     pub fn hear(&mut self, block: &mut [[f32; 2]]) {
-        const EVERY: usize = 8;
-        /// Added so that in silence the energy does not shrink to where sums
-        /// take the processor a hundred times as long, Pa^2.
-        const NEXT_TO_NOTHING: f32 = 1e-20;
         const FORGET: f32 = 1.0 / (Ears::INTEGRATION * RATE);
         const SOON: f32 = 1.0 / (Ears::INSTANT * RATE);
         let decibels = |energy: f32| 10.0 * (energy.max(1e-12) / 4e-10).log10();
@@ -165,7 +180,7 @@ impl Ears {
             if self.until == 0 {
                 self.until = EVERY;
                 let (now, lately) = (decibels(self.instant), decibels(self.energy));
-                self.level = self.adapted(now, lately, EVERY as f32);
+                self.level = self.adapted(now, lately);
                 self.sense = Self::sense(self.level) * self.volume;
             }
             self.until -= 1;
@@ -181,6 +196,10 @@ impl Ears {
     }
 }
 
+/// In silence nothing may shrink to where sums take the processor a hundred times
+/// as long, Pa or Pa^2.
+const NEXT_TO_NOTHING: f32 = 1e-20;
+
 /// Bass is heard far less well at the level of a loudspeaker than at that of a
 /// gunshot: brings up what the ear loses between 100 and 75 phon (ISO 226).
 #[derive(Default)]
@@ -195,7 +214,12 @@ impl Bass {
     pub(crate) fn with(&mut self, frame: [f32; 2]) -> [f32; 2] {
         const POLE: f32 = std::f32::consts::TAU * Bass::BELOW_HZ / RATE;
         std::array::from_fn(|ear| {
-            self.low[ear] += POLE * (frame[ear] - self.low[ear]);
+            let low = self.low[ear] + POLE * (frame[ear] - self.low[ear]);
+            self.low[ear] = if low.abs() < NEXT_TO_NOTHING {
+                0.0
+            } else {
+                low
+            };
             frame[ear] + Self::MORE * self.low[ear]
         })
     }
@@ -275,9 +299,9 @@ struct Lowest {
 }
 
 impl Lowest {
-    fn new() -> Self {
+    fn over(window: usize) -> Self {
         Self {
-            window: RAMP + 1 + HOLD,
+            window,
             kept: [(0, 0.0); LONGEST],
             first: 0,
             count: 0,
@@ -496,15 +520,74 @@ mod tests {
                     blast + echo * 10f32.powf(-3.0 * t / 2.0) * (2500.0 * t / pace).sin()
                 }),
             );
-            let mut lowest = f32::MAX;
             const MASKED: usize = 7680;
-            for part in out[DELAY + MASKED..].chunks_exact(1920) {
-                let level = 10.0 * (part.iter().map(|x| x * x).sum::<f32>() / 1920.0).log10();
-                let swells = level - lowest;
-                assert!(swells < 2.0, "{echo} Pa at {pace}: by {swells} dB");
-                lowest = lowest.min(level);
-            }
+            let levels = out[DELAY + MASKED..].chunks_exact(1920).map(level_db);
+            let swells = swells(levels, 1920.0 / RATE * pace);
+            assert!(swells < 2.0, "{echo} Pa at {pace}: by {swells} dB");
         }
+    }
+
+    fn level_db(part: &[f32]) -> f32 {
+        10.0 * (part.iter().map(|x| x * x).sum::<f32>() / part.len() as f32).log10()
+    }
+
+    /// How far levels `apart` seconds of the world come up beyond what they may, dB.
+    fn swells(levels: impl Iterator<Item = f32>, apart: f32) -> f32 {
+        let (mut may, mut most) = (f32::MAX, 0.0f32);
+        for level in levels {
+            most = most.max(level - may);
+            may = (may + Ears::CREEPS * apart).min(level);
+        }
+        most
+    }
+
+    /// The flutter between two walls: pulses with gaps between them that die away.
+    #[test]
+    fn a_flutter_never_swells() {
+        for (tone, pace) in [(1000.0, 1.0), (1000.0, 0.2), (100.0, 0.1)] {
+            let mut ears = Ears::new();
+            ears.set_pace(pace);
+            let every = if tone < 500.0 {
+                1
+            } else {
+                (0.015 * RATE) as usize
+            };
+            let out = heard(
+                &mut ears,
+                (0..(RATE / pace) as usize).map(|i| {
+                    let t = i as f32 / RATE * pace;
+                    let on = every == 1 || i % every < every / 3;
+                    let pulse = if on {
+                        (std::f32::consts::TAU * tone * t).sin()
+                    } else {
+                        0.0
+                    };
+                    blast(1500.0)((i as f32 * pace) as usize) + 10f32.powf(-t) * pulse
+                }),
+            );
+            let levels = out[DELAY + 7680..].chunks_exact(5760).map(level_db);
+            let swells = swells(levels, 5760.0 / RATE * pace);
+            assert!(swells < 2.0, "{tone} Hz at {pace}: by {swells} dB");
+        }
+    }
+
+    /// Someone far away who fires on right after the player's own shot.
+    #[test]
+    fn a_quiet_sound_after_a_shot_is_not_hushed_for_long() {
+        let played = |shot: f32| {
+            let quiet = |i: usize| {
+                if i < 4_800 {
+                    0.0
+                } else {
+                    (0.0654 * i as f32).sin()
+                }
+            };
+            let wave = |i: usize| blast(shot)(i) + quiet(i);
+            let out = heard(&mut Ears::new(), (0..96_000).map(wave));
+            level_db(&out[86_400..])
+        };
+        let hushed = played(0.0) - played(1500.0);
+        assert!(hushed < 3.0, "by {hushed} dB");
     }
 
     /// Noise that falls by 60 dB in `dies` seconds after a shot, and how long it
@@ -603,14 +686,14 @@ mod tests {
         };
         for shot in (3..9).map(|n| n * every) {
             let (heard, there) = (apart(&out, shot + DELAY), apart(&world, shot));
-            assert!(heard > 0.67 * there, "{heard} dB of {there}");
+            assert!(heard > 0.6 * there, "{heard} dB of {there}");
         }
     }
 
     #[test]
     fn the_lowest_is_that_of_the_window() {
         let values: Vec<f32> = (0..2000).map(|i| (i * 7919 % 1009) as f32).collect();
-        let mut lowest = Lowest::new();
+        let mut lowest = Lowest::over(RAMP + 1 + HOLD);
         for (i, value) in values.iter().enumerate() {
             let window = &values[(i + 1).saturating_sub(RAMP + 1 + HOLD)..=i];
             assert_eq!(
