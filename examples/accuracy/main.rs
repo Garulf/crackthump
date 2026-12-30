@@ -103,6 +103,7 @@ const PARTS: &[(&str, Work)] = &[
     ("walls", walls),
     ("rooms", rooms),
     ("doors", out_of_a_door),
+    ("doors, coming in", in_by_a_door),
 ];
 
 fn main() -> ExitCode {
@@ -1133,6 +1134,111 @@ fn out_of_a_door() -> Part {
     }
 }
 
+/// A shot outside, heard in a hall that it comes into by the door, against the
+/// sound of the shot itself a metre off.
+fn in_by_a_door() -> Part {
+    let gun = sample(M4, 368.0, Muzzle::Bare);
+    let tuned = calibrate(gun.cartridge);
+    let rounds: [Round; 6] = std::array::from_fn(|i| {
+        let mut rng = Rng::new(60 + i as u64);
+        Round::bake(&gun, Muzzle::Bare, tuned, true, &mut rng)
+    });
+    let lean = Directivity::new(Muzzle::Bare);
+    let worn = worn(&gun, Muzzle::Bare, YARDSTICK.into());
+    let office = [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some);
+    let hall = [9.0, 11.0, 14.0, 6.0, 4.0, 1.6].map(Some);
+    let away = [0.0, -1.0, 0.0];
+    let across = [1.0, 0.0, 0.0];
+    let cases = [
+        (
+            "office, 6 m before the door, aimed away",
+            office,
+            Material::Plaster,
+            1.2,
+            6.0,
+            0.0,
+            away,
+        ),
+        (
+            "office, 6 m before the door, aimed at it",
+            office,
+            Material::Plaster,
+            1.2,
+            6.0,
+            0.0,
+            AIM,
+        ),
+        (
+            "office, 15 m before the door",
+            office,
+            Material::Plaster,
+            1.2,
+            15.0,
+            0.0,
+            across,
+        ),
+        (
+            "office, 6 m off beside the door",
+            office,
+            Material::Plaster,
+            1.2,
+            6.0,
+            5.0,
+            across,
+        ),
+        (
+            "concrete hall, 10 m before the gate",
+            hall,
+            Material::Concrete,
+            3.0,
+            10.0,
+            0.0,
+            across,
+        ),
+        (
+            "concrete hall, 10 m off beside the gate",
+            hall,
+            Material::Concrete,
+            3.0,
+            10.0,
+            12.0,
+            across,
+        ),
+    ];
+    let checks = std::thread::scope(|scope| {
+        let running = cases.map(|(name, walls, material, wide, off, aside, aim)| {
+            let (gun, rounds, lean) = (&gun, &rounds, &lean);
+            scope.spawn(move || {
+                let hall = Hall {
+                    name,
+                    walls,
+                    material,
+                    floor: Material::Concrete,
+                };
+                let door = Door {
+                    middle: [0.0, -walls[3].expect("the door's wall"), -0.5],
+                    wide,
+                    high: 2.2,
+                };
+                let muzzle = [aside, door.middle[1] - off, 0.0];
+                let traced = exact::traced_in(&hall, &door, muzzle, aim, lean);
+                let ours = heard_inside(&hall, &door, gun, rounds, muzzle, aim);
+                let start = (exact::metres(muzzle) / air::SOUND_SPEED / BIN) as usize;
+                compared_outside(&hall, &ours[start..], &traced[start..], worn)
+            })
+        });
+        (running.into_iter())
+            .flat_map(|r| r.join().expect("a hall panicked"))
+            .collect()
+    });
+    Part {
+        heading: "What a shot outside brings into a hall by its door, dB against it at 1 m",
+        source: "exact: 400,000 rays traced through the door and the hall\n  given: what a blast loses by its own strength, which rays do not"
+            .into(),
+        checks,
+    }
+}
+
 /// Places as far from the door as the listener, all round the front of it.
 /// Straight before it alone, the bare wall opposite throws its echoes at them.
 fn before(door: &Door) -> [Vec3; 7] {
@@ -1149,9 +1255,12 @@ fn compared_outside(
     traced: &[[f64; 3]],
     worn: [f64; 3],
 ) -> Vec<Check> {
+    /// dB below all of it.
+    const FAINT: f64 = 15.0;
+    let whole = |b: usize| 10.0 * traced.iter().map(|e| e[b]).sum::<f64>().log10();
     let mut checks = vec![];
     for (b, band) in ["bass", "middle", "treble"].into_iter().enumerate() {
-        for (from, to) in [(0.05, 0.15), (0.15, 0.4)] {
+        for (from, to) in [(0.012, 0.05), (0.05, 0.15), (0.15, 0.4)] {
             let level = |e: &[[f64; 3]]| {
                 let sum: f64 = e[(from / BIN) as usize..(to / BIN) as usize]
                     .iter()
@@ -1159,6 +1268,10 @@ fn compared_outside(
                     .sum();
                 10.0 * sum.max(1e-12).log10()
             };
+            // What comes after, and the shot itself, are much louder.
+            if (from, to) == (0.012, 0.05) && level(traced) < whole(b) - FAINT {
+                continue;
+            }
             checks.push(Check {
                 what: format!(
                     "{}, {band}, {:.0} to {:.0} ms",
@@ -1175,6 +1288,107 @@ fn compared_outside(
     checks
 }
 
+/// [`heard_outside`] for a gun outside and a listener in the hall.
+fn heard_inside(
+    hall: &Hall,
+    door: &Door,
+    gun: &Gun,
+    rounds: &[Round],
+    muzzle: Vec3,
+    aim: Vec3,
+) -> Vec<[f64; 3]> {
+    let site = Site::new(boxed([0.0; 3], hall.walls, hall.material, hall.floor));
+    let between = by_the_door(door, muzzle, [0.0; 3]);
+    let rounds: Vec<&Round> = rounds.iter().collect();
+    averaged(&rounds, |round, seed| {
+        let shot = Shot {
+            gun,
+            round,
+            muzzle,
+            aim,
+            range: 300.0,
+            own: false,
+            at: 0.0,
+            around: None,
+        };
+        in_bands(&heard_by_a_microphone(
+            &shot,
+            [0.0; 3],
+            &site,
+            &between,
+            usize::MAX,
+            seed,
+            |mixer| mixer.enter(Place::new(&site.room)),
+        ))
+    })
+}
+
+/// On average over the `rounds` the energy per band and bin of what `heard` gives
+/// for each, against that of the shot at 1 m.
+fn averaged(rounds: &[&Round], heard: impl Fn(&Round, u64) -> Vec<[f64; 3]>) -> Vec<[f64; 3]> {
+    let gun = sample(M4, 368.0, Muzzle::Bare);
+    let nowhere = Site::new(Surroundings::OPEN);
+    let lean = f64::from(Directivity::new(Muzzle::Bare).towards(-1.0) / YARDSTICK).powi(2);
+    let mut mean = vec![[0.0f64; 3]; (1.0 / BIN) as usize];
+    for (&round, seed) in rounds.iter().zip(6..) {
+        let near = Shot {
+            gun: &gun,
+            round,
+            muzzle: [0.0, YARDSTICK, 0.0],
+            aim: AIM,
+            range: 300.0,
+            own: false,
+            at: 0.0,
+            around: None,
+        };
+        let near = heard_by_a_microphone(
+            &near,
+            [0.0; 3],
+            &nowhere,
+            &Between::Nothing,
+            1,
+            seed,
+            |_| (),
+        );
+        let near = in_bands(&near);
+        let whole: [f64; 3] =
+            std::array::from_fn(|b| near.iter().map(|e| e[b]).sum::<f64>() / lean);
+        for (mean, e) in mean.iter_mut().zip(heard(round, seed)) {
+            for b in 0..3 {
+                mean[b] += e[b] / whole[b] / rounds.len() as f64;
+            }
+        }
+    }
+    mean
+}
+
+/// A second of the first `most` voices of a shot.
+#[allow(clippy::too_many_arguments)]
+fn heard_by_a_microphone(
+    shot: &Shot,
+    at: Vec3,
+    site: &Site,
+    between: &Between,
+    most: usize,
+    seed: u64,
+    enter: impl Fn(&mut Mixer),
+) -> Vec<[f32; 2]> {
+    let mut voices: Vec<Voice> = vec![];
+    let mut rng = Rng::new(seed);
+    let listener = Listener {
+        position: at,
+        ..listener()
+    };
+    compose(shot, &listener, site, between, &mut rng, |v| voices.push(v));
+    voices.truncate(most);
+    let mut mixer = Mixer::microphone();
+    enter(&mut mixer);
+    voices.into_iter().for_each(|v| mixer.play(v));
+    let mut out = vec![[0.0f32; 2]; 48_000];
+    mixer.render(&mut out);
+    out
+}
+
 /// Energy per band and bin against that of the shot at 1 m, on average over
 /// the rounds.
 fn heard_outside(
@@ -1186,27 +1400,12 @@ fn heard_outside(
 ) -> Vec<[f64; 3]> {
     let site = Site::new(boxed(muzzle, hall.walls, hall.material, hall.floor));
     let nowhere = Site::new(Surroundings::OPEN);
-    let half = 0.5 * door.wide;
-    let edge = |side: f32| sub(along(door.middle, [1.0, 0.0, 0.0], side * half), muzzle);
-    let turn = |v: Vec3| v[0].atan2(-v[1]);
-    let shared = (turn(edge(1.0)) - turn(edge(-1.0))).abs() / std::f32::consts::TAU;
-    let between = if muzzle[0] == 0.0 {
-        Between::Opening {
-            at: [0.0, door.middle[1], 0.0],
-            wide: door.wide,
-            shared,
-        }
-    } else {
-        Between::Wall {
-            around: Some([half, door.middle[1], 0.0]),
-            shared,
-            thickness: 0.3,
-            material: Material::Concrete,
-        }
-    };
-    let mut mean = vec![[0.0f64; 3]; (1.0 / BIN) as usize];
-    for (i, round) in rounds.iter().enumerate() {
-        let bands = |muzzle, between: &Between, around, first: usize| {
+    let ears = before(door);
+    let mut mean = vec![[0.0; 3]; (1.0 / BIN) as usize];
+    for (i, ear) in ears.into_iter().enumerate() {
+        let between = by_the_door(door, muzzle, ear);
+        let some = [&rounds[i % rounds.len()], &rounds[(i + 1) % rounds.len()]];
+        let heard = averaged(&some, |round, seed| {
             let shot = Shot {
                 gun,
                 round,
@@ -1215,44 +1414,55 @@ fn heard_outside(
                 range: 300.0,
                 own: false,
                 at: 0.0,
-                around,
+                around: Some(Beyond {
+                    site: &site,
+                    number: 0,
+                }),
             };
-            let mut voices: Vec<Voice> = vec![];
-            compose(
+            let place = |mixer: &mut Mixer| mixer.enter_beyond(0, Place::new(&site.room));
+            in_bands(&heard_by_a_microphone(
                 &shot,
-                &listener(),
+                ear,
                 &nowhere,
-                between,
-                &mut Rng::new(6 + i as u64),
-                |v| voices.push(v),
-            );
-            voices.truncate(first);
-            let mut mixer = Mixer::microphone();
-            mixer.enter_beyond(0, Place::new(&site.room));
-            voices.into_iter().for_each(|v| mixer.play(v));
-            let mut out = vec![[0.0f32; 2]; 48_000];
-            mixer.render(&mut out);
-            in_bands(&out)
-        };
-        let near = bands([0.0, YARDSTICK, 0.0], &Between::Nothing, None, 1);
-        let lean = f64::from(Directivity::new(Muzzle::Bare).towards(-1.0) / YARDSTICK).powi(2);
-        let whole: [f64; 3] =
-            std::array::from_fn(|b| near.iter().map(|e| e[b]).sum::<f64>() / lean);
-        for (mean, e) in mean.iter_mut().zip(bands(
-            muzzle,
-            &between,
-            Some(Beyond {
-                site: &site,
-                number: 0,
-            }),
-            usize::MAX,
-        )) {
+                &between,
+                usize::MAX,
+                seed,
+                place,
+            ))
+        });
+        for (mean, heard) in mean.iter_mut().zip(heard) {
             for b in 0..3 {
-                mean[b] += e[b] / whole[b] / rounds.len() as f64;
+                mean[b] += heard[b] / ears.len() as f64;
             }
         }
     }
     mean
+}
+
+/// What stands between a gun and a listener on the two sides of a wall with a
+/// door, exactly.
+fn by_the_door(door: &Door, gun: Vec3, listener: Vec3) -> Between {
+    let middle = [door.middle[0], door.middle[1], 0.0];
+    let half = 0.5 * door.wide;
+    let jamb = |side: f32| along(middle, [1.0, 0.0, 0.0], side * half);
+    let turn = |v: Vec3| (v[0] - gun[0]).atan2((v[1] - gun[1]).abs());
+    let shared = (turn(jamb(1.0)) - turn(jamb(-1.0))).abs() / std::f32::consts::TAU;
+    let way = sub(listener, gun);
+    let by = gun[0] + way[0] * (middle[1] - gun[1]) / way[1];
+    if (by - middle[0]).abs() < half {
+        Between::Opening {
+            at: middle,
+            wide: door.wide * way[1].abs() / length(way),
+            shared,
+        }
+    } else {
+        Between::Wall {
+            around: Some(jamb((by - middle[0]).signum())),
+            shared,
+            thickness: 0.3,
+            material: Material::Concrete,
+        }
+    }
 }
 
 fn listener() -> Listener {

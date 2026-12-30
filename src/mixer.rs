@@ -603,18 +603,20 @@ impl Place {
         })
     }
 
-    /// How long sound takes round the lines, s: it has to be sent this much
-    /// before it is to ring.
-    pub fn head_start(room: &Room) -> f32 {
+    /// How long sound takes round the lines, s, the shortest of them and on
+    /// average: it has to be sent the latter before it is to ring.
+    pub fn delays(room: &Room) -> [f32; 2] {
         let lengths = Self::lengths(room);
-        lengths.iter().sum::<usize>() as f32 / LINES as f32 / OUTPUT_RATE as f32
+        let shortest = lengths.into_iter().fold(usize::MAX, usize::min);
+        let mean = lengths.iter().sum::<usize>() as f32 / LINES as f32;
+        [shortest as f32, mean].map(|frames| frames / OUTPUT_RATE as f32)
     }
 
     pub fn new(room: &Room) -> Self {
         let rate = OUTPUT_RATE as f32;
         let crossover = Crossover::at(f64::from(OUTPUT_RATE));
         let lengths = Self::lengths(room);
-        let mean_length = Self::head_start(room);
+        let [_, mean_length] = Self::delays(room);
         // An exponential decay's energy comes 1/13.8 of its length after its
         // start on average.
         let decay = room.lateness.map(|late| (13.8 * late).clamp(0.05, 12.0));
@@ -819,7 +821,7 @@ mod tests {
             energy += e;
             moment += e * (i * BLOCK) as f32 / OUTPUT_RATE as f32;
         }
-        let late = moment / energy - 0.02 - Place::head_start(&room);
+        let late = moment / energy - 0.02 - Place::delays(&room)[1];
         assert!(
             (energy / sent / room.ringing[0] - 1.0).abs() < 0.3,
             "{} against {room:?}",

@@ -102,40 +102,100 @@ const BINS: usize = 1500;
 pub fn traced(hall: &Hall, gun: Vec3, aim: Vec3, lean: &Directivity) -> Vec<[f64; 3]> {
     const RAYS: usize = 400_000;
     const EAR: f32 = 0.4;
-    let sound = air::SOUND_SPEED as f32;
-    let volume = 4.0 / 3.0 * std::f32::consts::PI * EAR.powi(3);
-    let air_loss = air::BANDS_HZ.map(|f| air::absorption_db_per_m(f) as f32 / 4.343);
     let mut rng = Rng::new(77);
     let mut heard = vec![[0.0f64; 3]; BINS];
     for _ in 0..RAYS {
-        let mut at = gun;
-        let mut way = anywhere(&mut rng);
-        let mut energy =
-            [4.0 * std::f32::consts::PI * lean.towards(dot(way, aim)).powi(2) / RAYS as f32; 3];
-        let mut gone = 0.0f32;
-        while let Some((distance, wall)) = next_wall(&hall.walls, at, way) {
-            let nearest = -dot(at, way);
-            let past = length(along(at, way, nearest));
-            if past < EAR && nearest > -EAR && nearest < distance + EAR {
-                let half = (EAR * EAR - past * past).sqrt();
-                let chord = (nearest + half).min(distance) - (nearest - half).max(0.0);
-                let bin = (f64::from((gone + nearest.max(0.0)) / sound) / BIN) as usize;
-                if let (Some(bin), true) = (heard.get_mut(bin), chord > 0.0) {
-                    for (b, sum) in bin.iter_mut().enumerate() {
-                        let air = (-air_loss[b] * (gone + nearest)).exp();
-                        *sum += f64::from(energy[b] * air * chord / volume);
-                    }
-                }
-            }
-            gone += distance;
-            if f64::from(gone / sound) > BIN * BINS as f64 {
-                break;
-            }
-            at = along(at, way, distance * 0.9999);
-            bounce(hall, wall, &mut way, &mut energy, &mut rng);
-        }
+        let way = anywhere(&mut rng);
+        let energy = 4.0 * std::f32::consts::PI * lean.towards(dot(way, aim)).powi(2) / RAYS as f32;
+        follow(hall, None, gun, way, energy, EAR, &mut heard, &mut rng);
     }
     heard
+}
+
+/// The same for a shot outside, which comes in by the hall's door.
+pub fn traced_in(
+    hall: &Hall,
+    door: &Door,
+    gun: Vec3,
+    aim: Vec3,
+    lean: &Directivity,
+) -> Vec<[f64; 3]> {
+    const RAYS: usize = 400_000;
+    const EAR: f32 = 0.5;
+    let mut rng = Rng::new(79);
+    let mut heard = vec![[0.0f64; 3]; BINS];
+    for _ in 0..RAYS {
+        let across = [
+            0.5 * door.wide * rng.signed(),
+            0.0,
+            0.5 * door.high * rng.signed(),
+        ];
+        let to = sub(along(door.middle, across, 1.0), gun);
+        let (far, way) = (length(to), unit(to));
+        let part = door.wide * door.high * way[1].abs() / (far * far);
+        let energy = part * lean.towards(dot(way, aim)).powi(2) / RAYS as f32;
+        follow(
+            hall,
+            Some(door),
+            gun,
+            way,
+            energy,
+            EAR,
+            &mut heard,
+            &mut rng,
+        );
+    }
+    heard
+}
+
+/// Notes what a ray brings a listener at the origin with ears `ear` metres round,
+/// from the door on when it comes in by one, until it is lost.
+#[allow(clippy::too_many_arguments)]
+fn follow(
+    hall: &Hall,
+    door: Option<&Door>,
+    mut at: Vec3,
+    mut way: Vec3,
+    energy: f32,
+    ear: f32,
+    heard: &mut [[f64; 3]],
+    rng: &mut Rng,
+) {
+    const TOWARDS_US: usize = 3;
+    let sound = air::SOUND_SPEED as f32;
+    let volume = 4.0 / 3.0 * std::f32::consts::PI * ear.powi(3);
+    let air_loss = air::BANDS_HZ.map(|f| air::absorption_db_per_m(f) as f32 / 4.343);
+    let mut energy = [energy; 3];
+    let mut gone = 0.0f32;
+    while let Some((distance, wall)) = next_wall(&hall.walls, at, way) {
+        let nearest = -dot(at, way);
+        let past = length(along(at, way, nearest));
+        if past < ear && nearest > -ear && nearest < distance + ear {
+            let half = (ear * ear - past * past).sqrt();
+            let chord = (nearest + half).min(distance) - (nearest - half).max(0.0);
+            let bin = (f64::from((gone + nearest.max(0.0)) / sound) / BIN) as usize;
+            if let (Some(bin), true) = (heard.get_mut(bin), chord > 0.0) {
+                for (b, sum) in bin.iter_mut().enumerate() {
+                    let air = (-air_loss[b] * (gone + nearest)).exp();
+                    *sum += f64::from(energy[b] * air * chord / volume);
+                }
+            }
+        }
+        gone += distance;
+        if f64::from(gone / sound) > BIN * BINS as f64 {
+            return;
+        }
+        let point = along(at, way, distance);
+        if let Some(door) = door
+            && wall == TOWARDS_US
+            && 2.0 * (point[0] - door.middle[0]).abs() < door.wide
+            && 2.0 * (point[2] - door.middle[2]).abs() < door.high
+        {
+            return;
+        }
+        at = along(at, way, distance * 0.9999);
+        bounce(hall, wall, &mut way, &mut energy, rng);
+    }
 }
 
 /// A door in the wall towards -y, as wide and as high as this, m.

@@ -76,22 +76,24 @@ struct Bit {
 impl Spread {
     /// How strongly the place rings for the listener `after` seconds after a
     /// shot `there`, against one beside them that sounded alike all round:
-    /// energy. `lean` tells the pressure it sets out with each way. Within some
-    /// metres it is the same.
-    pub fn at(&self, there: Vec3, after: f32, lean: impl Fn(Vec3) -> f32) -> Option<f32> {
-        const NEAREST: f32 = 8.0;
+    /// energy. `lean` tells the pressure it sets out with each way. Nearer the
+    /// few rays tell less: how sure it is comes with it, from 0 to 1.
+    pub fn at(&self, there: Vec3, after: f32, lean: impl Fn(Vec3) -> f32) -> Option<(f32, f32)> {
+        const NEAREST: f32 = 6.0;
+        const SURE: f32 = 14.0;
         let far = there[0].hypot(there[1]);
         if far < NEAREST {
             return None;
         }
+        let sure = ((far - NEAREST) / (SURE - NEAREST)).min(1.0);
         let part = |knot: usize| self.part(knot, there, 0.25 * far, &lean);
         let next = KNOTS.partition_point(|t| *t < after);
         if next == 0 || next == KNOTS.len() {
-            return Some(part(next.min(KNOTS.len() - 1)));
+            return Some((part(next.min(KNOTS.len() - 1)), sure));
         }
         let between = (after - KNOTS[next - 1]) / (KNOTS[next] - KNOTS[next - 1]);
         let (before, then) = (part(next - 1), part(next));
-        Some(before + between * (then - before))
+        Some((before + between * (then - before), sure))
     }
 
     fn part(&self, knot: usize, there: Vec3, within: f32, lean: impl Fn(Vec3) -> f32) -> f32 {
