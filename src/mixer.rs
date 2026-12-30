@@ -142,6 +142,8 @@ pub struct Playing {
     bands: [Bands; 2],
     /// The highest of its gains.
     loud: f32,
+    /// The world's pace when it arrived.
+    pace: f32,
 }
 
 impl Playing {
@@ -171,6 +173,7 @@ impl From<Voice> for Playing {
         }
         Self {
             loud,
+            pace: 1.0,
             voice,
             bands: [Bands::default(); 2],
         }
@@ -212,6 +215,8 @@ pub struct Mixer {
     send: Vec<f32>,
     world: Vec<[f32; 2]>,
     pace: Pace,
+    /// Frames since the world stood still.
+    still: usize,
     /// `None` to put out the pressure itself, in pascals.
     ears: Option<Ears>,
     /// Waves and places finished with, to be dropped by another thread.
@@ -241,6 +246,7 @@ impl Mixer {
             send: vec![0.0; BLOCK],
             world: vec![[0.0; 2]; BLOCK],
             pace: Pace::new(BLOCK),
+            still: 0,
             ears: Some(Ears::new()),
             spent: Vec::with_capacity(MOST_COMING),
         }
@@ -273,6 +279,12 @@ impl Mixer {
         self.now
     }
 
+    /// The world's frame that the next [`Self::render`] will end with, if it is
+    /// asked for `count`.
+    pub fn after(&self, count: usize) -> u64 {
+        self.now + self.pace.takes(count) as u64
+    }
+
     /// Whether anything is left to hear.
     pub fn is_silent(&self) -> bool {
         self.playing.is_empty()
@@ -301,6 +313,7 @@ impl Mixer {
             let Some(Coming(mut faintest)) = self.coming.pop() else {
                 break;
             };
+            faintest.pace = self.pace.now();
             if faintest.loud >= DROWNED * strongest {
                 if self.playing.len() < MOST_VOICES {
                     self.playing.push(faintest);
@@ -362,18 +375,25 @@ impl Mixer {
     pub fn render(&mut self, mut out: &mut [[f32; 2]]) {
         let mut world = std::mem::take(&mut self.world);
         while !out.is_empty() {
-            let (count, new) = if self.pace.stands_still() {
+            let is_still = self.pace.stands_still();
+            let (count, new) = if is_still {
                 out.fill([0.0; 2]);
                 (out.len(), 0)
             } else {
                 self.pace.plan(out.len())
             };
             let (block, rest) = std::mem::take(&mut out).split_at_mut(count);
-            if !self.pace.stands_still() {
+            // What is on its way through the ears comes out before they rest: a
+            // pause is not a quiet they could recover in.
+            let rests = is_still && self.still > crate::ears::DELAY;
+            if is_still {
+                self.still = self.still.saturating_add(count);
+            } else {
+                self.still = 0;
                 self.make(&mut world[..new]);
                 self.pace.play(&world[..new], block);
             }
-            if let Some(ears) = &mut self.ears {
+            if let Some(ears) = self.ears.as_mut().filter(|_| !rests) {
                 ears.set_pace(self.pace.now());
                 ears.hear(block);
             }
@@ -441,7 +461,7 @@ impl Playing {
         match self.voice.into {
             Destination::Ears(ears) => {
                 for (ear, (late, gains)) in ears.into_iter().enumerate() {
-                    let begin = begin - late * OUTPUT_RATE as f32 * PER_FRAME;
+                    let begin = begin - self.pace * late * OUTPUT_RATE as f32 * PER_FRAME;
                     read(wave, begin, block.len(), |i, x| {
                         block[i][ear] += crossover.weigh(&mut bands[ear], x, gains);
                     });
@@ -905,6 +925,64 @@ mod tests {
             peak.abs_diff(9_600 + 9_600 + 4 * crate::pace::DELAY) < 12,
             "{peak}"
         );
+    }
+
+    #[test]
+    fn the_ears_are_as_far_apart_as_ever_at_the_pace_a_voice_comes_in() {
+        let mut mixer = Mixer::microphone();
+        let mut out = vec![[0.0f32; 2]; 48_000];
+        mixer.render(&mut out[..4_800]);
+        // Composed at the full pace, heard at a tenth of it.
+        mixer.play(Voice {
+            wave: click(),
+            at: 6_000.0,
+            into: Destination::Ears([(0.0, [1.0; 3]), (0.000_65, [1.0; 3])]),
+        });
+        mixer.set_pace(0.1);
+        mixer.render(&mut out[4_800..]);
+        let peak = |ear: usize| {
+            (0..out.len())
+                .max_by(|a, b| out[*a][ear].total_cmp(&out[*b][ear]))
+                .unwrap()
+        };
+        let apart = peak(1) as i64 - peak(0) as i64;
+        assert!((apart - 31).abs() <= 10, "{apart} frames");
+    }
+
+    #[test]
+    fn how_much_of_the_world_comes_next_is_known_beforehand() {
+        let mut mixer = Mixer::new();
+        let mut out = vec![[0.0f32; 2]; 700];
+        for (pace, count) in [(1.0, 480), (0.1, 480), (0.1, 700), (0.6, 13), (1.0, 700)] {
+            mixer.set_pace(pace);
+            let after = mixer.after(count);
+            mixer.render(&mut out[..count]);
+            assert_eq!(mixer.now(), after, "{count} at {pace}");
+        }
+    }
+
+    #[test]
+    fn a_pause_does_not_bring_the_tail_up() {
+        let tail = |pause: usize| {
+            let mut mixer = Mixer::new();
+            let wave: Arc<[f32]> = (0..96_000)
+                .map(|i| if i < 400 { 100.0 } else { 0.01 } * (i as f32 * 0.05).sin())
+                .collect();
+            mixer.play(Voice {
+                wave,
+                at: 100.0,
+                into: Destination::Ears([(0.0, [1.0; 3]); 2]),
+            });
+            let mut out = vec![[0.0f32; 2]; 9_600];
+            mixer.render(&mut out);
+            mixer.set_pace(0.0);
+            (0..pause).for_each(|_| mixer.render(&mut out));
+            mixer.set_pace(1.0);
+            mixer.render(&mut out);
+            out[4_800..].iter().map(|x| x[0] * x[0]).sum::<f32>()
+        };
+        let louder = 10.0 * (tail(25) / tail(1)).log10();
+        assert!(louder.abs() < 0.1, "{louder} dB");
     }
 
     /// Held down for no longer than a blast is at full pace, the gain would

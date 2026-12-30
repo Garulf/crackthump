@@ -869,7 +869,7 @@ impl Head {
         Destination::Ears([-1.0f32, 1.0].map(|ear| {
             let towards = ear * side;
             let angle = towards.acos();
-            let late = self.pace * Self::RADIUS / air::SOUND_SPEED as f32
+            let late = Self::RADIUS / air::SOUND_SPEED as f32
                 * if towards > 0.0 {
                     1.0 - towards
                 } else {
@@ -1404,8 +1404,6 @@ mod tests {
         assert!(right.1[2] > 3.0 * left.1[2]);
     }
 
-    /// In real time, that is: a world at a quarter of the pace is a quarter as
-    /// late for as long.
     #[test]
     fn slow_motion_does_not_make_the_head_bigger() {
         let ears = |pace| {
@@ -1417,8 +1415,7 @@ mod tests {
             ears
         };
         let ([left, right], [slow_left, slow_right]) = (ears(1.0), ears(0.25));
-        let apart = (left.0 - right.0) / (slow_left.0 - slow_right.0);
-        assert!((apart - 4.0).abs() < 1e-3, "{apart}");
+        assert_eq!((left.0, right.0), (slow_left.0, slow_right.0));
         let shade = |b: usize| slow_left.1[b] / left.1[b];
         assert!(
             shade(2) > 1.5 && shade(0) < 1.2,

@@ -14,16 +14,45 @@ pub const DELAY: usize = TAPS / 2 + 1;
 /// Frames made at a time.
 const MOST: usize = 512;
 
-const SLOWEST: f32 = 0.05;
+/// The slowest that the world is heard at; slower than this only at 0.
+pub const SLOWEST: f32 = 0.05;
 
-pub struct Pace {
+/// Where the next frame lies in the world.
+#[derive(Clone, Copy)]
+struct Glide {
     now: f32,
     wanted: f32,
+    /// How far between two of the world's frames.
+    part: f32,
+}
+
+impl Glide {
+    /// Goes on by a frame, and tells how many of the world's that were.
+    fn step(&mut self) -> usize {
+        /// Of the way to another pace, a frame: there in some 25 ms.
+        const SHARE: f32 = 1.0 / (0.008 * OUTPUT_RATE as f32);
+        const THERE: f32 = 1e-4;
+        /// How much faster it runs to get back onto the world's own frames.
+        const PULL: f32 = 1.0 / 512.0;
+        self.now += SHARE * (self.wanted - self.now);
+        if (self.wanted - self.now).abs() < THERE {
+            self.now = self.wanted;
+        }
+        self.part += self.now;
+        if self.now == 1.0 && self.part > 1.0 {
+            self.part = (self.part + PULL).min(2.0);
+        }
+        let whole = self.part as usize;
+        self.part = self.part.fract();
+        whole
+    }
+}
+
+pub struct Pace {
+    glide: Glide,
     is_held: bool,
     /// Down to 0 while held.
     heard: f32,
-    /// How far between two of the world's frames the next one lies.
-    part: f32,
     /// The world's last [`TAPS`] frames and room for new ones.
     kept: Vec<[f32; 2]>,
     /// Where each frame lies, from the plan to the playing of it.
@@ -35,11 +64,13 @@ impl Pace {
     /// `block` frames of the world are made at a time at most.
     pub fn new(block: usize) -> Self {
         Self {
-            now: 1.0,
-            wanted: 1.0,
+            glide: Glide {
+                now: 1.0,
+                wanted: 1.0,
+                part: 0.0,
+            },
             is_held: false,
             heard: 1.0,
-            part: 0.0,
             kept: vec![[0.0; 2]; TAPS + block],
             places: Vec::with_capacity(MOST),
             between: (0..=STEPS)
@@ -49,14 +80,14 @@ impl Pace {
     }
 
     pub fn now(&self) -> f32 {
-        self.now
+        self.glide.now
     }
 
     /// From 1 down; at 0 the world stands still and is not heard.
     pub fn set(&mut self, pace: f32) {
         self.is_held = pace <= 0.0;
         if !self.is_held {
-            self.wanted = pace.clamp(SLOWEST, 1.0);
+            self.glide.wanted = pace.clamp(SLOWEST, 1.0);
         }
     }
 
@@ -73,31 +104,26 @@ impl Pace {
     /// How many of `left` frames come next, and how many of the world's have
     /// to be made for them.
     pub fn plan(&mut self, left: usize) -> (usize, usize) {
-        /// Of the way to another pace, a frame: there in some 25 ms.
-        const GLIDE: f32 = 1.0 / (0.008 * OUTPUT_RATE as f32);
-        const THERE: f32 = 1e-4;
-        /// How much faster it runs to get back onto the world's own frames.
-        const PULL: f32 = 1.0 / 512.0;
         let block = self.kept.len() - TAPS;
-        let count = ((block - 2) as f32 / self.now.max(self.wanted)) as usize;
+        let count = ((block - 2) as f32 / self.glide.now.max(self.glide.wanted)) as usize;
         let count = count.min(left).min(MOST);
         self.places.clear();
         let first = TAPS / 2 - 1;
         let mut at = first;
         for _ in 0..count {
-            self.places.push((at, self.part));
-            self.now += GLIDE * (self.wanted - self.now);
-            if (self.wanted - self.now).abs() < THERE {
-                self.now = self.wanted;
-            }
-            self.part += self.now;
-            if self.now == 1.0 && self.part > 1.0 {
-                self.part = (self.part + PULL).min(2.0);
-            }
-            at += self.part as usize;
-            self.part = self.part.fract();
+            self.places.push((at, self.glide.part));
+            at += self.glide.step();
         }
         (count, at - first)
+    }
+
+    /// How many of the world's frames the next `count` will take.
+    pub fn takes(&self, count: usize) -> usize {
+        if self.stands_still() {
+            return 0;
+        }
+        let mut glide = self.glide;
+        (0..count).map(|_| glide.step()).sum()
     }
 
     /// Plays the frames planned last, with the world's `new` ones.
