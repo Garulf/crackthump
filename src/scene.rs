@@ -701,26 +701,44 @@ pub(crate) fn by_a_gap(gun: Vec3, edge: Vec3, beyond: Option<Vec3>, listener: Ve
 pub(crate) fn past_the_edges(gun: Vec3, listener: Vec3, between: &Between) -> [f32; 3] {
     /// What gets through the narrowest opening that is seen through.
     const LEAST: f32 = 0.05;
-    let edges = match *between {
+    let [left, right, below, above] = match *between {
         Between::Edges(edges) => edges,
-        Between::Opening { at, wide, .. } => {
+        Between::Opening { at, wide, tall, .. } => {
             let [x, y, _] = sub(listener, gun);
             let aside = unit([-y, x, 0.0]);
             let post = |half: f32| Some(along(at, aside, half * wide));
-            [post(0.5), post(-0.5), None, None]
+            let level = |up: f32| move |far: f32| along(at, [0.0, 0.0, up], far);
+            [
+                post(0.5),
+                post(-0.5),
+                tall[0].map(level(-1.0)),
+                tall[1].map(level(1.0)),
+            ]
         }
         Between::Nothing | Between::Wall { .. } => return [1.0; 3],
     };
-    let mut left = [1.0; 3];
-    for edge in edges.into_iter().flatten() {
-        let part = beside(gun, edge, listener);
-        (left.iter_mut().zip(part)).for_each(|(left, part)| *left -= 1.0 - part);
-    }
-    left.map(|left| left.max(LEAST))
+    // What two edges side by side take adds up; a frame lets by what each of its
+    // two pairs does of what the other leaves.
+    let by_pair = |pair: [Option<Vec3>; 2]| {
+        let mut left = [1.0; 3];
+        for edge in pair.into_iter().flatten() {
+            let part = beside(gun, edge, listener);
+            (left.iter_mut().zip(part)).for_each(|(left, part)| *left -= 1.0 - part);
+        }
+        left.map(|left: f32| left.max(LEAST))
+    };
+    let (level, upright) = (by_pair([left, right]), by_pair([below, above]));
+    std::array::from_fn(|b| level[b] * upright[b])
 }
 
-/// How high doors and windows are, m.
+/// How high doors and windows are, m: so far below and above the line of sight,
+/// when nothing else is known.
 const HIGH: f32 = 2.2;
+const TALL: [f32; 2] = [1.5, HIGH - 1.5];
+
+fn high(tall: [Option<f32>; 2]) -> f32 {
+    tall[0].unwrap_or(TALL[0]) + tall[1].unwrap_or(TALL[1])
+}
 
 /// How sound that something throws back gets from the gun to the listener.
 enum WayIn {
@@ -734,6 +752,7 @@ enum WayIn {
 struct Door {
     at: Vec3,
     wide: f32,
+    tall: [Option<f32>; 2],
     gun: Vec3,
     listener: Vec3,
     /// Where what throws it back has to be.
@@ -765,6 +784,7 @@ impl Door {
         Some(Self {
             at: along(edge, [x / aside, y / aside, 0.0], 0.5 * wide),
             wide,
+            tall: [None; 2],
             gun,
             listener,
             side: Side::Gun,
@@ -784,9 +804,10 @@ impl WayIn {
         match *between {
             Between::Nothing | Between::Edges(_) => Self::Free,
             Between::Wall { shared, .. } => Self::Shared(shared),
-            Between::Opening { at, wide, .. } => Self::Through(Door {
+            Between::Opening { at, wide, tall, .. } => Self::Through(Door {
                 at,
                 wide,
+                tall,
                 gun,
                 listener,
                 side: Side::Either,
@@ -803,6 +824,7 @@ impl WayIn {
             Self::Through(Door {
                 at,
                 wide,
+                tall,
                 gun,
                 listener,
                 ref side,
@@ -822,7 +844,8 @@ impl WayIn {
                 let part = past(from) / (past(from) - past(to)).min(-1e-3);
                 let [x, y, z] = sub(along(from, sub(to, from), part), at);
                 let aside = (x * through[1] - y * through[0]).abs();
-                f32::from(u8::from(aside < 0.5 * wide && z.abs() < HIGH))
+                let far = tall[usize::from(z > 0.0)].unwrap_or(HIGH);
+                f32::from(u8::from(aside < 0.5 * wide && z.abs() < far))
             }
         }
     }
@@ -1036,7 +1059,7 @@ fn reverberant(
         let way = unit(sub(at, shot.muzzle));
         shot.round.directivity.towards(dot(way, shot.aim)).powi(2)
     };
-    let (at, wide, same, walls) = match *between {
+    let (at, wide, high, same, walls) = match *between {
         Between::Nothing | Between::Edges(_) => {
             return Fed {
                 gains: [1.0; 3],
@@ -1044,7 +1067,7 @@ fn reverberant(
                 there: whole,
             };
         }
-        Between::Opening { at, wide, .. } => (at, wide, 0.0, [0.0; 3]),
+        Between::Opening { at, wide, tall, .. } => (at, wide, high(tall), 0.0, [0.0; 3]),
         Between::Wall {
             other: _,
             beyond: _,
@@ -1063,6 +1086,7 @@ fn reverberant(
             (
                 at,
                 wide,
+                HIGH,
                 ((shared - SAME) / (1.0 - SAME)).clamp(0.0, 1.0),
                 through(material, thickness).map(|kept| onto * kept * kept),
             )
@@ -1070,7 +1094,7 @@ fn reverberant(
     };
     let outside = length(sub(at, shot.muzzle)).min(direct.distance);
     let air = air::transmission(f64::from(outside));
-    let let_in = towards(at) * taken_up(wide * HIGH, outside);
+    let let_in = towards(at) * taken_up(wide * high, outside);
     let apart = outside * (1.0 - same);
     Fed {
         gains: std::array::from_fn(|b| {
@@ -1248,9 +1272,14 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
     };
     let (around, shared, thickness, material) = match *between {
         Between::Nothing | Between::Edges(_) => return None,
-        Between::Opening { at, wide, shared } => {
+        Between::Opening {
+            at,
+            wide,
+            tall,
+            shared,
+        } => {
             let (inside, outside) = (length(sub(at, gun)), length(sub(listener, at)));
-            let seen = taken_up(wide * HIGH, outside);
+            let seen = taken_up(wide * high(tall), outside);
             return by(at, inside, outside, wide, 1.0 - shared, [seen; 3]);
         }
         Between::Wall {
@@ -1778,6 +1807,7 @@ mod tests {
         let before = late(Between::Opening {
             at: [0.0, 12.0, 0.0],
             wide: 1.5,
+            tall: [None; 2],
             shared,
         });
         let behind = late(Between::Wall {
@@ -1798,6 +1828,7 @@ mod tests {
         let door = Between::Opening {
             at: [0.0, 6.0, 0.0],
             wide: 2.0,
+            tall: [None; 2],
             shared: 0.1,
         };
         let way_in = WayIn::of(gun, listener, &door);
@@ -2017,6 +2048,7 @@ mod tests {
                 Between::Opening {
                     at,
                     wide: 2.0,
+                    tall: [None; 2],
                     shared,
                 },
                 Between::Wall {

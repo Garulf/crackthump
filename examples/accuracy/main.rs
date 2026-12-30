@@ -1683,6 +1683,7 @@ fn by_the_door(door: &Door, gun: Vec3, listener: Vec3) -> Between {
         Between::Opening {
             at: middle,
             wide: door.wide * way[1].abs() / length(way),
+            tall: [None; 2],
             shared,
         }
     } else {

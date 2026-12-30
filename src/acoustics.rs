@@ -190,6 +190,9 @@ pub enum Between {
         at: Vec3,
         /// How wide it is, m.
         wide: f32,
+        /// How far below and above that it reaches, m, when its sill and its
+        /// lintel are that near.
+        tall: [Option<f32>; 2],
         /// As for a wall.
         shared: f32,
     },

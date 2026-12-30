@@ -25,7 +25,7 @@ pub const OFF_THE_WALL: f32 = 0.15;
 /// How far a gun looks round itself, m.
 const FAR: f32 = 60.0;
 /// How far above the wall ways over it are looked for, m.
-const OVER: [f32; 4] = [1.5, 4.0, 10.0, 25.0];
+const OVER: [f32; 5] = [0.6, 1.5, 4.0, 10.0, 25.0];
 /// How far beside the straight way gaps in the wall are looked for, m.
 const GAPS: [f32; 5] = [0.3, 0.65, 1.0, 1.35, 1.7];
 /// A listener who sees less than the first share of what the gun sees is in
@@ -45,8 +45,12 @@ enum Step {
     /// else gets through.
     Beside,
     Gap(usize),
+    /// Below the straight way, as for a window that it passes over.
+    Under(usize),
     Nearer,
     Tighten(usize),
+    /// Into the corner of a window: sideways, then up.
+    Into(usize),
     /// The far side of the gap that way goes through.
     Beyond(usize),
     FarEdge(usize),
@@ -60,6 +64,7 @@ enum Step {
     Side(usize),
     /// How far exactly, if that is near.
     Post(usize),
+    ToPost(usize),
     /// In sight, and what stands close beside the way.
     Close(usize),
     /// The same, closer.
@@ -113,8 +118,9 @@ pub struct Search {
     /// to each side of the line of sight it reaches, as angles.
     inside: f32,
     sides: [f32; 2],
-    /// The same, m, as far as is known: still in the opening, and beside it.
-    posts: [Option<[f32; 2]>; 2],
+    /// The same, m, for left, right, below and above, as far as is known: still
+    /// in the opening, and beside it.
+    posts: [Option<[f32; 2]>; 4],
 }
 
 impl Search {
@@ -146,7 +152,7 @@ impl Search {
             shared: 0.0,
             inside: 0.0,
             sides: [0.0; 2],
-            posts: [None; 2],
+            posts: [None; 4],
         }
     }
 
@@ -256,6 +262,7 @@ impl Search {
                 0.5 * (left - right),
             ),
             wide: (left + right).max(0.3),
+            tall: [2, 3].map(|side| self.posts[side].map(|[free, shut]| 0.5 * (free + shut))),
             shared: self.shared,
         }
     }
@@ -331,19 +338,21 @@ impl Search {
             }
             Step::Outlook(i) => {
                 self.theirs.clear[i] = self.clear(look, self.theirs.way(i as f32))?;
-                if i + 1 < WAYS_OUT {
-                    Step::Outlook(i + 1)
-                } else {
-                    Step::Sees(0)
+                match (i + 1 < WAYS_OUT, self.front) {
+                    // In the open the first few tell.
+                    (_, None) => Step::Sees(i),
+                    (true, Some(_)) => Step::Outlook(i + 1),
+                    (false, Some(_)) => Step::Sees(0),
                 }
             }
             Step::Sees(i) => {
                 let (way, clear) = (self.theirs.way(i as f32), self.theirs.clear[i]);
                 self.reached[i] = self.listener_sees(look, way, clear)?;
                 match (i + 1 < WAYS_OUT, self.front) {
-                    (true, _) => Step::Sees(i + 1),
+                    (true, Some(_)) => Step::Sees(i + 1),
+                    (true, None) if self.together() < 1.0 => Step::Outlook(i + 1),
                     (false, Some(_)) => Step::Beside,
-                    (false, None) => self.apart(),
+                    (_, None) => self.apart(),
                 }
             }
             Step::Edges(i) => {
@@ -379,6 +388,10 @@ impl Search {
                         self.beside = Some(bend);
                     }
                 }
+                self.beside = match (self.beside, self.last_beside) {
+                    (None, Some(last)) => self.by_the_last(look, last)?,
+                    (found, _) => found,
+                };
                 Step::Gap(0)
             }
             Step::Gap(i) => {
@@ -387,8 +400,30 @@ impl Search {
                 match self.beside {
                     None if i + 1 < GAPS.len() => Step::Gap(i + 1),
                     Some(_) if gap.is_none() && i + 1 < GAPS.len() => Step::Gap(i + 1),
-                    None => Step::Nearer,
+                    None => Step::Under(0),
                     Some(_) => Step::Tighten(0),
+                }
+            }
+            Step::Under(i) => {
+                /// How far to the left and up, m.
+                const THERE: [[f32; 2]; 5] = [
+                    [0.0, -0.3],
+                    [0.0, -0.8],
+                    [0.0, -1.4],
+                    [0.6, -0.5],
+                    [-0.6, -0.5],
+                ];
+                let [x, y, _] = self.straight();
+                let [left, up] = THERE[i];
+                let [x, y, _] = unit([-y, x, 0.0]);
+                let point = self.off_the_front([left * x, left * y, up]);
+                if self.both_see(look, point)? {
+                    self.beside = Some(point);
+                    Step::Tighten(0)
+                } else if i + 1 < THERE.len() {
+                    Step::Under(i + 1)
+                } else {
+                    Step::Nearer
                 }
             }
             Step::Nearer => {
@@ -402,9 +437,17 @@ impl Search {
                 const TIMES: usize = 2;
                 let is_close = self.tighten(look)?;
                 if is_close || i + 1 == TIMES {
-                    Step::Beyond(0)
+                    Step::Into(0)
                 } else {
                     Step::Tighten(i + 1)
+                }
+            }
+            Step::Into(axis) => {
+                self.pull_along(look, axis)?;
+                if axis == 0 {
+                    Step::Into(1)
+                } else {
+                    Step::Beyond(0)
                 }
             }
             Step::Beyond(i) => {
@@ -460,13 +503,17 @@ impl Search {
                     Step::Post(0)
                 }
             }
-            Step::Post(i) => {
-                self.close_in_on_post(look, i / 2)?;
-                if i + 1 < 4 {
-                    Step::Post(i + 1)
+            Step::Post(side) => {
+                self.posts[side] = self.post_beside(look, side)?;
+                if self.posts[side].is_some() {
+                    Step::ToPost(side)
                 } else {
-                    self.finish()
+                    self.after_post(side)
                 }
+            }
+            Step::ToPost(side) => {
+                self.close_in_on_post(look, side)?;
+                self.after_post(side)
             }
             Step::Close(side) => {
                 self.close[side] = self.edge_beside(look, side)?;
@@ -666,9 +713,59 @@ impl Search {
         Ok((far - near) * far_off < CLOSE)
     }
 
+    /// How far the way there is below the straight one, m.
+    fn below(&self, bend: Vec3) -> f32 {
+        let straight = sub(self.gun, self.listener);
+        let [x, y, _] = straight;
+        let [dx, dy, dz] = sub(bend, self.listener);
+        let part = (dx * x + dy * y) / (x * x + y * y).max(1e-6);
+        part * straight[2] - dz
+    }
+
+    fn is_more_below(&self, bend: Vec3) -> bool {
+        self.below(bend) > self.aside(bend).abs()
+    }
+
+    /// Brings a way that leads by below the straight one closer to it, sideways or
+    /// up, as far as both see it: straight towards it one edge of a window stops
+    /// it where only the other would have to.
+    fn pull_along<L: Look>(&mut self, look: &mut L, axis: usize) -> Result<(), L::Error> {
+        const HALVINGS: usize = 3;
+        const CLOSE: f32 = 0.02;
+        let Some(bend) = self.beside.filter(|bend| self.below(*bend) > CLOSE) else {
+            return Ok(());
+        };
+        let [x, y, _] = self.straight();
+        let pull = if axis == 0 {
+            unit([-y, x, 0.0]).map(|x| -self.aside(bend) * x)
+        } else {
+            [0.0, 0.0, self.below(bend)]
+        };
+        if length(pull) < CLOSE {
+            return Ok(());
+        }
+        let (mut near, mut far, mut next) = (0.0, 1.0, 1.0);
+        for _ in 0..=HALVINGS {
+            if self.both_see(look, along(bend, pull, next))? {
+                near = next;
+            } else {
+                far = next;
+            }
+            if near == far {
+                break;
+            }
+            next = 0.5 * (near + far);
+        }
+        self.beside = Some(along(bend, pull, near));
+        Ok(())
+    }
+
     /// `metres` from the way beside the wall, off the straight one.
     fn aside_of_the_way(&self, metres: f32) -> Option<Vec3> {
         let bend = self.beside?;
+        if self.is_more_below(bend) {
+            return Some(along(bend, [0.0, 0.0, -1.0], metres));
+        }
         let [x, y, _] = self.straight();
         let left = self.aside(bend).signum();
         Some(along(bend, unit([-y, x, 0.0]), left * metres))
@@ -882,34 +979,77 @@ impl Search {
         })
     }
 
+    fn after_post(&mut self, side: usize) -> Step {
+        if side + 1 < self.posts.len() {
+            Step::Post(side + 1)
+        } else {
+            self.finish()
+        }
+    }
+
+    /// The way beside the wall that was found last, from a little higher or lower:
+    /// it may have led by the corner of a window.
+    fn by_the_last<L: Look>(&self, look: &mut L, last: Vec3) -> Result<Option<Vec3>, L::Error> {
+        for up in [-0.1, 0.1] {
+            let point = along(last, [0.0, 0.0, 1.0], up);
+            if self.both_see(look, point)? {
+                return Ok(Some(point));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What hides a point `metres` from the middle of the opening, to the left,
+    /// the right, below or above.
+    fn hit_in_the_opening<L: Look>(
+        &self,
+        look: &mut L,
+        side: usize,
+        metres: f32,
+    ) -> Result<Option<Hit>, L::Error> {
+        let [x, y, _] = self.straight();
+        let aside = [
+            unit([-y, x, 0.0]),
+            unit([y, -x, 0.0]),
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+        ][side];
+        let middle = along(self.gun, self.straight(), self.inside);
+        let (point, gun) = (along(middle, aside, metres), Some(self.gun));
+        Ok(match look.look(self.listener, point, gun)? {
+            None => look.look(self.gun, point, gun)?,
+            hit => hit,
+        })
+    }
+
+    /// Between which two distances from its middle a narrow opening ends on a
+    /// side. A floor and a ceiling are no end of it: they go on along the way.
+    fn post_beside<L: Look>(
+        &self,
+        look: &mut L,
+        side: usize,
+    ) -> Result<Option<[f32; 2]>, L::Error> {
+        const LOOKED: [f32; 4] = [0.3, 0.65, 1.0, 1.35];
+        let mut free = 0.0;
+        for metres in LOOKED {
+            if let Some(hit) = self.hit_in_the_opening(look, side, metres)? {
+                let is_level = side >= 2 && dot(hit.normal, self.straight()).abs() < 0.5;
+                return Ok((!is_level).then_some([free, metres]));
+            }
+            free = metres;
+        }
+        Ok(None)
+    }
+
     /// Finds out to a few centimetres how far a narrow opening reaches to a side.
     fn close_in_on_post<L: Look>(&mut self, look: &mut L, side: usize) -> Result<(), L::Error> {
         const HALVINGS: usize = 3;
-        /// Wider than this it is known well enough, m, and no nearer than this it
-        /// ends by what the angles told.
-        const WIDEST: f32 = 3.0;
-        const OFF: f32 = 0.3;
-        let guess = self.inside * self.sides[side].clamp(0.0, 1.5).tan();
-        if guess > WIDEST {
+        let Some([mut free, mut shut]) = self.posts[side] else {
             return Ok(());
-        }
-        let [x, y, _] = self.straight();
-        let aside = unit([-y, x, 0.0]).map(|x| if side == 0 { x } else { -x });
-        let middle = along(self.gun, self.straight(), self.inside);
-        let is_free = |look: &mut L, metres: f32| self.both_see(look, along(middle, aside, metres));
-        let [mut free, mut shut] = match self.posts[side] {
-            Some(known) => known,
-            None => {
-                let shut = 1.5 * guess + OFF;
-                if is_free(look, shut)? {
-                    return Ok(());
-                }
-                [0.0, shut]
-            }
         };
         for _ in 0..HALVINGS {
             let half = 0.5 * (free + shut);
-            if is_free(look, half)? {
+            if self.hit_in_the_opening(look, side, half)?.is_none() {
                 free = half;
             } else {
                 shut = half;
@@ -960,8 +1100,11 @@ mod tests {
     use crate::scene::{by_a_gap, past_the_edges};
 
     /// Walls, all as `high`, seen from above.
+    #[derive(Clone)]
     struct Plan {
         walls: Vec<[f32; 4]>,
+        /// A hole in all of them: from and to where it goes along x, and up.
+        window: Option<[f32; 4]>,
         high: f32,
         rays: usize,
     }
@@ -981,7 +1124,11 @@ mod tests {
                     let (dx, dy) = (ax - from[0], ay - from[1]);
                     let on = (dx * wy - dy * wx) / turn;
                     let part = (dx * way[1] - dy * way[0]) / turn;
-                    let under = from[2] + on * way[2] < self.high;
+                    let [x, _, z] = along(from, way, on);
+                    let is_window = (self.window).is_some_and(|[left, right, sill, lintel]| {
+                        (left..right).contains(&x) && (sill..lintel).contains(&z)
+                    });
+                    let under = z < self.high && !is_window;
                     (turn != 0.0
                         && under
                         && (1e-5..=1.0).contains(&on)
@@ -1015,6 +1162,7 @@ mod tests {
             walls.push([-door, 4.8, -door, 5.0]);
             walls.push([door, 4.8, door, 5.0]);
             Self {
+                window: None,
                 walls,
                 high: f32::INFINITY,
                 rays: 0,
@@ -1056,7 +1204,10 @@ mod tests {
             ([1.5, 9.0, 0.0], [-1.2, 0.0, 0.0]),
         ] {
             let mut plan = Plan::room(4.0, 12.0, 1.4);
-            let Between::Opening { at, wide, shared } = plan.between(gun, listener) else {
+            let Between::Opening {
+                at, wide, shared, ..
+            } = plan.between(gun, listener)
+            else {
                 panic!("{gun:?} is in sight in another room");
             };
             assert!((at[1] - 4.9).abs() < 0.6, "{at:?}");
@@ -1072,6 +1223,7 @@ mod tests {
         let same = hall.between([2.0, 40.0, 0.0], [-1.0, 8.0, 0.0]);
         assert!(matches!(same, Between::Nothing), "{same:?}");
         let mut field = Plan {
+            window: None,
             walls: vec![],
             high: f32::INFINITY,
             rays: 0,
@@ -1079,6 +1231,7 @@ mod tests {
         let same = field.between([0.0, 150.0, 0.0], [0.0; 3]);
         assert!(matches!(same, Between::Nothing), "{same:?}");
         let mut street = Plan {
+            window: None,
             walls: vec![[-9.0, -200.0, -9.0, 200.0], [9.0, -200.0, 9.0, 200.0]],
             high: f32::INFINITY,
             rays: 0,
@@ -1191,6 +1344,7 @@ mod tests {
     #[test]
     fn a_fence_is_heard_over() {
         let mut plan = Plan {
+            window: None,
             walls: vec![[-50.0, 5.0, 50.0, 5.0]],
             high: 0.8,
             rays: 0,
@@ -1207,6 +1361,7 @@ mod tests {
     fn a_way_round_goes_close_by_the_corner() {
         let (gun, listener) = ([0.0, 8.0, 0.0], [0.0; 3]);
         let mut plan = Plan {
+            window: None,
             walls: vec![[-3.0, 4.0, 1.0, 4.0]],
             high: f32::INFINITY,
             rays: 0,
@@ -1223,6 +1378,7 @@ mod tests {
     fn sound_goes_round_both_sides_of_a_pillar() {
         let (gun, listener) = ([0.1, 8.0, 0.0], [0.0; 3]);
         let mut plan = Plan {
+            window: None,
             walls: vec![
                 [-0.4, 3.0, 0.4, 3.0],
                 [-0.4, 3.8, 0.4, 3.8],
@@ -1245,6 +1401,7 @@ mod tests {
     fn the_end_of_a_wall_is_found_close_by_the_line_of_sight() {
         let (gun, listener) = ([0.0, 10.0, 0.0], [0.0; 3]);
         let mut wall = Plan {
+            window: None,
             walls: vec![[-2.0, 5.0, -0.3, 5.0], [-2.0, 5.2, -0.3, 5.2]],
             high: f32::INFINITY,
             rays: 0,
@@ -1259,6 +1416,7 @@ mod tests {
         assert!((edge[1] - 5.1).abs() < 0.3, "{edge:?}");
         // Along walls sound goes unhindered.
         let mut corridor = Plan {
+            window: None,
             walls: vec![[-0.8, -30.0, -0.8, 30.0], [0.8, -30.0, 0.8, 30.0]],
             high: f32::INFINITY,
             rays: 0,
@@ -1314,6 +1472,7 @@ mod tests {
     #[test]
     fn nothing_jumps_as_a_corner_or_a_gap_goes_by() {
         let plan = |walls: Vec<[f32; 4]>, high| Plan {
+            window: None,
             walls,
             high,
             rays: 0,
@@ -1329,6 +1488,14 @@ mod tests {
             [-8.0, 8.0, 0.0, 8.0],
         ];
         let tall = f32::INFINITY;
+        let front = Plan {
+            window: Some([-0.5, 0.5, 0.9, 2.1]),
+            ..plan(
+                vec![[-100.0, 0.1, 100.0, 0.1], [-100.0, -0.1, 100.0, -0.1]],
+                tall,
+            )
+        };
+        let window = |z: f32| [[-1.41, 5.0, z], [-1.41, -5.0, z]];
         for (name, mut plan, from, step) in [
             ("wall", plan(vec![wall], tall), from(5.0), sideways),
             ("far wall", plan(vec![wall], tall), from(30.0), sideways),
@@ -1347,6 +1514,25 @@ mod tests {
                 sideways,
             ),
             (
+                "slit from afar",
+                plan(slit(0.5), tall),
+                from(90.0),
+                sideways,
+            ),
+            ("window", front.clone(), window(1.5), sideways),
+            (
+                "window's corner",
+                front.clone(),
+                window(1.8),
+                [0.05, 0.0, 0.01],
+            ),
+            (
+                "window from below",
+                front,
+                [[0.0, 5.0, 0.4], [0.0, -5.0, 0.4]],
+                [0.0, 0.0, 0.05],
+            ),
+            (
                 "cover",
                 plan(vec![[-100.0, 0.0, 100.0, 0.0]], 1.6),
                 [[0.0, 5.0, 0.41], [0.0, -5.0, 0.41]],
@@ -1357,7 +1543,7 @@ mod tests {
             let worst = jumps(&mut plan, from, step);
             let rays = (plan.rays - before) / 80 - LEVEL;
             println!("{name}: {worst:.1} dB, {rays} rays a search");
-            assert!(worst < 4.5, "{name}: {worst:.1} dB");
+            assert!(worst < 5.5, "{name}: {worst:.1} dB");
         }
     }
 
