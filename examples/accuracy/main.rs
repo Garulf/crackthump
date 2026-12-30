@@ -522,10 +522,10 @@ fn a_weighted_peak(wave: &[f32]) -> f64 {
 fn blast_around() -> Part {
     let guns = [
         sample(REMINGTON_308, 610.0, Muzzle::Bare),
-        sample(REMINGTON_308, 508.0, Muzzle::Bare),
-        sample(PUMP, 470.0, Muzzle::Bare),
-        sample(PYTHON, 102.0, Muzzle::Bare),
-        sample(GLOCK, 114.0, Muzzle::Bare),
+        sample(REMINGTON_308, 457.0, Muzzle::Bare),
+        sample(PUMP, 457.0, Muzzle::Bare),
+        sample(PYTHON, 76.0, Muzzle::Bare),
+        sample(GLOCK, 102.0, Muzzle::Bare),
         sample(M1911, 127.0, Muzzle::Bare),
     ];
     let mut checks = vec![];
