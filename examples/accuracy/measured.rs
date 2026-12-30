@@ -11,10 +11,21 @@ pub const TEN_SHOTS: &str =
     "https://www.montana.edu/rmaher/publications/maher_aesconf_0619_20461.pdf";
 pub const TEN_GUNS_AROUND: &str =
     "https://www.montana.edu/rmaher/publications/maher_aesconf_0610_1-6.pdf";
+pub const RIFLE_FROM_20_HZ: &str =
+    "https://pub.dega-akustik.de/DAS-DAGA_2025/files/upload/paper/188.pdf";
 pub const SILENCERS: &str = "https://pmc.ncbi.nlm.nih.gov/articles/PMC8588962/";
 pub const CRACKS: &str = "https://archive.cone.informatik.uni-freiburg.de/teaching/labcourse/Adhocnetworks-w07/wsn/shooter.pdf";
 pub const AIR: &str = "https://cdn.standards.iteh.ai/samples/20649/f3dc22f932b648bdbfb5fea04fe41f66/ISO-9613-2-1996.pdf";
 pub const WALLS: &str = "https://ntrs.nasa.gov/api/citations/19820003985/downloads/19820003985.pdf";
+
+/// A 5.56 rifle 10 m off, figures 7 to 9: degrees from the bore, and the
+/// spectrum at [`BASS_HZ`] against that at 500 Hz, dB.
+pub const BASS_556: [(f64, [f64; 4]); 3] = [
+    (10.0, [-18.6, -13.0, -9.2, -3.9]),
+    (90.0, [-19.0, -13.0, -9.1, -3.7]),
+    (130.0, [-16.0, -11.1, -7.7, -2.8]),
+];
+pub const BASS_HZ: [f64; 4] = [31.5, 63.0, 100.0, 200.0];
 
 /// Barrel in inches, velocity in ft/s.
 pub const M855_CUT_DOWN: &[(f64, f64)] = &[

@@ -95,6 +95,7 @@ const PARTS: &[(&str, Work)] = &[
     ("blast around an M16", blast_around_m16),
     ("blast by barrel", blast_inch_by_inch),
     ("blast around six guns", blast_around),
+    ("bass", bass),
     ("silencer", silencer),
     ("crack length", crack_length),
     ("crack strength", crack_strength),
@@ -550,6 +551,40 @@ fn blast_around() -> Part {
     Part {
         heading: "Level of the first 9 ms 3 m from the muzzle by angle, dB",
         source: measured::TEN_GUNS_AROUND.into(),
+        checks,
+    }
+}
+
+fn tone_db(wave: &[f32], hz: f64) -> f64 {
+    let turn = std::f64::consts::TAU * hz / RATE;
+    let (re, im) = wave
+        .iter()
+        .enumerate()
+        .fold((0.0, 0.0), |(re, im), (i, p)| {
+            let (sin, cos) = (turn * i as f64).sin_cos();
+            (re + f64::from(*p) * cos, im + f64::from(*p) * sin)
+        });
+    20.0 * f64::hypot(re, im).log10()
+}
+
+fn bass() -> Part {
+    let shots = Shots::of(&sample(M4, 508.0, Muzzle::Bare), Muzzle::Bare, 3);
+    let mut checks = vec![];
+    for (degrees, levels) in measured::BASS_556 {
+        let waves: Vec<_> = shots.at(10.0, degrees).collect();
+        let mean = |hz| waves.iter().map(|w| tone_db(w, hz)).sum::<f64>() / waves.len() as f64;
+        for (hz, level) in measured::BASS_HZ.into_iter().zip(levels) {
+            checks.push(Check {
+                what: format!("5.56, {degrees} degrees, {hz} Hz"),
+                ours: mean(hz) - mean(500.0),
+                reference: level,
+                within: Within::By(3.0),
+            });
+        }
+    }
+    Part {
+        heading: "Bass of a rifle 10 m off, dB against its 500 Hz",
+        source: measured::RIFLE_FROM_20_HZ.into(),
         checks,
     }
 }
@@ -1574,7 +1609,10 @@ fn heard_inside(
 fn averaged(rounds: &[&Round], heard: impl Fn(&Round, u64) -> Vec<[f64; 3]>) -> Vec<[f64; 3]> {
     let gun = sample(M4, 368.0, Muzzle::Bare);
     let nowhere = Site::new(Surroundings::OPEN);
-    let lean = f64::from(Directivity::new(Muzzle::Bare, gun.cartridge.test_velocity).towards(-1.0) / YARDSTICK).powi(2);
+    let lean = f64::from(
+        Directivity::new(Muzzle::Bare, gun.cartridge.test_velocity).towards(-1.0) / YARDSTICK,
+    )
+    .powi(2);
     let mut mean = vec![[0.0f64; 3]; (1.0 / BIN) as usize];
     for (&round, seed) in rounds.iter().zip(6..) {
         let near = Shot {
