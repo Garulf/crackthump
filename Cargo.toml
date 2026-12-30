@@ -1,0 +1,23 @@
+[package]
+name = "crackthump"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Gunshots computed from the gun: powder gas, muzzle blast, the bullet's shock wave and the way through the world."
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Garulf/crackthump"
+keywords = ["audio", "acoustics", "simulation", "synthesis", "physics"]
+categories = ["multimedia::audio", "simulation"]
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+type_complexity = "allow"
+needless_range_loop = "allow"
+manual_clamp = "allow"
+
+[profile.dev]
+opt-level = 2

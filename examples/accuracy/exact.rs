@@ -1,0 +1,174 @@
+//! Solutions that need no measurement: an edge, a bullet's shock cone, and a
+//! box traced ray by ray.
+
+use std::f64::consts::{PI, TAU};
+
+use crackthump::acoustics::{Material, Vec3, along, dot, length, sub, unit};
+use crackthump::air;
+use crackthump::blast::Directivity;
+use crackthump::gas::RATE;
+use crackthump::rng::Rng;
+use crackthump::room::FITTINGS;
+
+/// A thin screen with its edge up: how far the gun and the listener are from
+/// its plane and how far below the edge, m.
+#[derive(Clone, Copy)]
+pub struct Screen {
+    pub gun: (f64, f64),
+    pub listener: (f64, f64),
+}
+
+impl Screen {
+    pub fn straight(self) -> f64 {
+        (self.gun.0 + self.listener.0).hypot(self.gun.1 - self.listener.1)
+    }
+
+    /// Pressure behind the screen against that without it, dB: the exact
+    /// field of a point source by a rigid half plane, as an integral along
+    /// the edge (Svensson, Fred and Vanderkooy 1999).
+    pub fn loss_db(self, hz: f64) -> f64 {
+        const INDEX: f64 = 0.5;
+        const STEPS: usize = 60_000;
+        const FAR: f64 = 9.0;
+        let (rs, rr) = (
+            self.gun.0.hypot(self.gun.1),
+            self.listener.0.hypot(self.listener.1),
+        );
+        let theta_s = self.gun.0.atan2(self.gun.1);
+        let theta_r = TAU - self.listener.0.atan2(self.listener.1);
+        let angles = [
+            PI + theta_s + theta_r,
+            PI + theta_s - theta_r,
+            PI - theta_s + theta_r,
+            PI - theta_s - theta_r,
+        ];
+        let k = TAU * hz / air::SOUND_SPEED;
+        let step = FAR / STEPS as f64;
+        let (re, im) = (0..STEPS).fold((0.0, 0.0), |(re, im), i| {
+            let eta = (i as f64 + 0.5) * step;
+            let way = (rs * rs + rr * rr + 2.0 * rs * rr * eta.cosh()).sqrt();
+            let beta: f64 = angles
+                .iter()
+                .map(|a| (INDEX * a).sin() / ((INDEX * eta).cosh() - (INDEX * a).cos()))
+                .sum();
+            let size = INDEX / TAU * beta / way * step;
+            let (sin, cos) = (k * way).sin_cos();
+            (re - size * cos, im + size * sin)
+        });
+        20.0 * (re.hypot(im) * self.straight()).log10()
+    }
+}
+
+/// What became of a tone in `click`, the answer to a single 1, dB.
+pub fn loss_db(click: &[f32], hz: f64) -> f64 {
+    let turn = TAU * hz / RATE;
+    let (re, im) = click
+        .iter()
+        .enumerate()
+        .fold((0.0, 0.0), |(re, im), (i, x)| {
+            let (sin, cos) = (turn * i as f64).sin_cos();
+            (re + f64::from(*x) * cos, im + f64::from(*x) * sin)
+        });
+    -20.0 * re.hypot(im).log10()
+}
+
+/// When the first sound of a bullet reaches a point, s after the shot: the
+/// least over the whole path of its flight there and the sound's way on.
+pub fn first_crack(velocity: f64, loss_per_m: f64, ahead: f64, aside: f64) -> f64 {
+    const STEP: f64 = 0.01;
+    (0..(ahead / STEP) as usize)
+        .map(|i| {
+            let s = i as f64 * STEP;
+            ((loss_per_m * s).exp() - 1.0) / (loss_per_m * velocity)
+                + aside.hypot(ahead - s) / air::SOUND_SPEED
+        })
+        .fold(f64::MAX, f64::min)
+}
+
+/// A box around the listener at the origin, in the order of
+/// [`crackthump::acoustics::boxed`].
+pub struct Hall {
+    pub name: &'static str,
+    pub walls: [Option<f32>; 6],
+    pub material: Material,
+    pub floor: Material,
+}
+
+pub const BIN: f64 = 2e-3;
+const BINS: usize = 1500;
+
+/// Energy per band and bin of [`BIN`] seconds after the shot, for a shot that
+/// brings a unit of energy at 1 m.
+pub fn traced(hall: &Hall, gun: Vec3, aim: Vec3, lean: &Directivity) -> Vec<[f64; 3]> {
+    const RAYS: usize = 400_000;
+    const EAR: f32 = 0.4;
+    let sound = air::SOUND_SPEED as f32;
+    let volume = 4.0 / 3.0 * std::f32::consts::PI * EAR.powi(3);
+    let air_loss = air::BANDS_HZ.map(|f| air::absorption_db_per_m(f) as f32 / 4.343);
+    let mut rng = Rng::new(77);
+    let mut heard = vec![[0.0f64; 3]; BINS];
+    for _ in 0..RAYS {
+        let mut at = gun;
+        let mut way = anywhere(&mut rng);
+        let mut energy =
+            [4.0 * std::f32::consts::PI * lean.towards(dot(way, aim)).powi(2) / RAYS as f32; 3];
+        let mut gone = 0.0f32;
+        while let Some((distance, wall)) = next_wall(&hall.walls, at, way) {
+            let nearest = -dot(at, way);
+            let past = length(along(at, way, nearest));
+            if past < EAR && nearest > -EAR && nearest < distance + EAR {
+                let half = (EAR * EAR - past * past).sqrt();
+                let chord = (nearest + half).min(distance) - (nearest - half).max(0.0);
+                let bin = (f64::from((gone + nearest.max(0.0)) / sound) / BIN) as usize;
+                if let (Some(bin), true) = (heard.get_mut(bin), chord > 0.0) {
+                    for (b, sum) in bin.iter_mut().enumerate() {
+                        let air = (-air_loss[b] * (gone + nearest)).exp();
+                        *sum += f64::from(energy[b] * air * chord / volume);
+                    }
+                }
+            }
+            gone += distance;
+            if f64::from(gone / sound) > BIN * BINS as f64 {
+                break;
+            }
+            let material = if wall == 5 { hall.floor } else { hall.material };
+            let surface = material.surface();
+            for (e, a) in energy.iter_mut().zip(surface.absorption) {
+                *e *= 1.0 - (a + FITTINGS).min(1.0);
+            }
+            at = along(at, way, distance * 0.9999);
+            let (axis, out) = (wall / 2, if wall % 2 == 0 { 1.0 } else { -1.0 });
+            if rng.unit() < surface.scatter {
+                let mut normal = [0.0; 3];
+                normal[axis] = -out;
+                way = unit(along(anywhere(&mut rng), normal, 1.0));
+            } else {
+                way[axis] = -way[axis];
+            }
+        }
+    }
+    heard
+}
+
+fn anywhere(rng: &mut Rng) -> Vec3 {
+    let z = rng.signed();
+    let turn = std::f32::consts::TAU * rng.unit();
+    let flat = (1.0 - z * z).sqrt();
+    [flat * turn.cos(), flat * turn.sin(), z]
+}
+
+fn next_wall(walls: &[Option<f32>; 6], at: Vec3, way: Vec3) -> Option<(f32, usize)> {
+    (0..6)
+        .filter_map(|w| {
+            let (axis, out) = (w / 2, if w % 2 == 0 { 1.0 } else { -1.0 });
+            let speed = way[axis] * out;
+            let distance = (walls[w]? - at[axis] * out) / speed;
+            (speed > 0.0).then_some((distance.max(0.0), w))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// From the listener to the gun.
+pub fn metres(gun: Vec3) -> f64 {
+    f64::from(length(sub(gun, [0.0; 3])))
+}

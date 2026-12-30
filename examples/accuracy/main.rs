@@ -1,0 +1,1062 @@
+//! Holds the simulation against published measurements and exact solutions:
+//! `cargo run --release --example accuracy [-- <part of a heading>]`.
+//! Ends with an error when anything is further off than its source allows.
+
+mod exact;
+mod grid;
+mod measured;
+
+use std::process::ExitCode;
+
+use crackthump::acoustics::{
+    Between, DIRECTIONS, LEAKS_DB, Material, Vec3, boxed, diffraction, direction, through,
+};
+use crackthump::air;
+use crackthump::arsenal::{Gun, Muzzle, gun};
+use crackthump::blast::{self, Directivity};
+use crackthump::cartridge::{self, Cartridge};
+use crackthump::gas::RATE;
+use crackthump::interior::{NOMINAL, burn, calibrate};
+use crackthump::mixer::{Bands, Crossover, Destination, Mixer, OUTPUT_RATE, Place, Voice};
+use crackthump::rng::Rng;
+use crackthump::scene::{Head, Listener, Round, Shot, Site, aged_for, compose};
+use crackthump::shockwave;
+use exact::{BIN, Hall, Screen};
+use measured::OCTAVES;
+
+const INCH: f64 = 0.0254;
+const FOOT: f64 = 0.3048;
+
+/// How far ours may lie from the reference.
+#[derive(Clone, Copy)]
+enum Within {
+    /// The reference's own unit.
+    By(f64),
+    /// A share of the reference.
+    Share(f64),
+}
+
+struct Check {
+    what: String,
+    ours: f64,
+    reference: f64,
+    within: Within,
+}
+
+impl Check {
+    fn off(&self) -> f64 {
+        match self.within {
+            Within::By(most) => (self.ours - self.reference).abs() / most,
+            Within::Share(most) => (self.ours / self.reference - 1.0).abs() / most,
+        }
+    }
+
+    fn print(&self) {
+        let (gap, most) = match self.within {
+            Within::By(most) => (
+                format!("{:+.2}", self.ours - self.reference),
+                format!("{most:.2}"),
+            ),
+            Within::Share(most) => (
+                format!("{:+.1} %", 100.0 * (self.ours / self.reference - 1.0)),
+                format!("{:.0} %", 100.0 * most),
+            ),
+        };
+        let mark = if self.off() > 1.0 { "OFF" } else { "" };
+        println!(
+            "  {:<44} {:>10.2} {:>10.2} {gap:>9} {most:>6} {mark}",
+            self.what, self.ours, self.reference
+        );
+    }
+}
+
+struct Part {
+    heading: &'static str,
+    source: String,
+    checks: Vec<Check>,
+}
+
+type Work = fn() -> Part;
+
+const PARTS: &[(&str, Work)] = &[
+    ("speed by barrel, 5.56", speeds_556),
+    ("speed by barrel, 5.56 short", speeds_556_short),
+    ("speed by barrel, 5.56 inch by inch", speeds_inch_by_inch),
+    ("pressure at the muzzle", muzzle_pressure),
+    ("speed by barrel, .308", speeds_308),
+    ("speed by barrel, 9 mm", speeds_9),
+    ("blast on a grid, strength", blast_on_a_grid),
+    ("blast on a grid, by angle", blast_on_a_grid_by_angle),
+    ("blast from shot to shot", shot_to_shot),
+    ("blast around an M16", blast_around_m16),
+    ("blast by barrel", blast_inch_by_inch),
+    ("blast around six guns", blast_around),
+    ("silencer", silencer),
+    ("crack length", crack_length),
+    ("crack strength", crack_strength),
+    ("crack arrival", crack_arrival),
+    ("air, pure tones", air_tones),
+    ("air, as played", air_played),
+    ("ageing in steps", ageing_steps),
+    ("edges", edges),
+    ("walls", walls),
+    ("rooms", rooms),
+];
+
+fn main() -> ExitCode {
+    let wanted = std::env::args().nth(1).unwrap_or_default();
+    let parts: Vec<Part> = std::thread::scope(|scope| {
+        let running: Vec<_> = PARTS
+            .iter()
+            .filter(|(name, _)| name.contains(&wanted))
+            .map(|(_, work)| scope.spawn(work))
+            .collect();
+        running
+            .into_iter()
+            .map(|r| r.join().expect("a check panicked"))
+            .collect()
+    });
+    for part in &parts {
+        println!("\n{}\n  {}", part.heading, part.source);
+        println!(
+            "  {:<44} {:>10} {:>10} {:>9} {:>6}",
+            "", "ours", "reference", "apart", "most"
+        );
+        part.checks.iter().for_each(Check::print);
+    }
+    println!("\nWithin what the source allows:");
+    let mut all_good = true;
+    for part in &parts {
+        let good = part.checks.iter().filter(|c| c.off() <= 1.0).count();
+        all_good &= good == part.checks.len();
+        println!("  {:<62} {good:>3} of {}", part.heading, part.checks.len());
+    }
+    if all_good {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn speeds(
+    heading: &'static str,
+    source: &str,
+    cartridge: &Cartridge,
+    table: &[(f64, f64)],
+    within: f64,
+) -> Part {
+    let tuned = calibrate(cartridge);
+    let speed = |inches: f64| burn(cartridge, inches * INCH, tuned, NOMINAL).velocity;
+    Part {
+        heading,
+        source: source.into(),
+        checks: table
+            .iter()
+            .map(|(inches, feet)| Check {
+                what: format!("{inches} inch barrel, m/s"),
+                ours: speed(*inches),
+                reference: feet * FOOT,
+                within: Within::Share(within),
+            })
+            .collect(),
+    }
+}
+
+/// Another maker's load: only how the speed falls with the barrel counts.
+fn speeds_against_longest(
+    heading: &'static str,
+    source: &str,
+    cartridge: &Cartridge,
+    table: &[(f64, f64)],
+    within: f64,
+) -> Part {
+    let mut part = speeds(heading, source, cartridge, table, within);
+    let scale = part.checks[0].ours / part.checks[0].reference;
+    for check in &mut part.checks {
+        check.reference *= scale;
+    }
+    part.checks.remove(0);
+    part
+}
+
+fn speeds_556() -> Part {
+    speeds(
+        "Muzzle velocity of M855 from one barrel cut shorter and shorter",
+        measured::CUT_DOWN_556,
+        &cartridge::NATO556,
+        measured::M855_CUT_DOWN,
+        0.03,
+    )
+}
+
+fn speeds_556_short() -> Part {
+    speeds(
+        "Muzzle velocity of M855 from short barrels",
+        measured::SHORT_556,
+        &cartridge::NATO556,
+        measured::M855_SHORT,
+        0.03,
+    )
+}
+
+fn speeds_308() -> Part {
+    speeds_against_longest(
+        "Fall of .308 velocity from a 28 inch barrel",
+        measured::CUT_DOWN_308,
+        &cartridge::NATO762,
+        measured::BALL_308,
+        0.03,
+    )
+}
+
+fn speeds_9() -> Part {
+    speeds_against_longest(
+        "Fall of 9 mm velocity from a 16 inch barrel",
+        measured::BY_THE_INCH_9,
+        &cartridge::LUGER9,
+        measured::LUGER,
+        // Ours is NATO's hot load, not the mean of ten from the shops.
+        0.06,
+    )
+}
+
+/// The guns of the measurements that the table lacks.
+fn sample(model: &str, barrel_mm: f64, muzzle: Muzzle) -> Gun {
+    let mut gun = *gun(model).unwrap();
+    gun.barrel = barrel_mm * 1e-3;
+    gun.muzzle = muzzle;
+    gun
+}
+
+const GLOCK: &str = "Glock 17";
+const M1911: &str = "Colt M1911A1";
+const PYTHON: &str = "Colt Python";
+const PUMP: &str = "Remington 870";
+const M4: &str = "Colt M4A1";
+const RIMFIRE: &str = "Ruger 10/22";
+const REMINGTON_308: &str = "Remington 700 AICS";
+
+fn ar15() -> Gun {
+    sample(M4, 406.0, Muzzle::FlashHider)
+}
+
+/// Shots of one gun, 1 m from the muzzle.
+struct Shots(Vec<blast::Blast>);
+
+impl Shots {
+    fn of(gun: &Gun, muzzle: Muzzle, count: usize) -> Self {
+        let tuned = calibrate(gun.cartridge);
+        let mut rng = Rng::new(41);
+        Self(
+            (0..count)
+                .map(|_| blast::fire(gun, muzzle, tuned, true, &mut rng))
+                .collect(),
+        )
+    }
+
+    /// What a microphone gets of each at `metres` and `degrees` from the bore.
+    fn at(&self, metres: f64, degrees: f64) -> impl Iterator<Item = Vec<f32>> {
+        self.0.iter().map(move |shot| {
+            let lean = shot.directivity.towards(degrees.to_radians().cos() as f32);
+            let air = air::transmission(metres);
+            let gains = std::array::from_fn(|b| lean * air[b] / metres as f32);
+            weighed(&blast::travel(&shot.wave, 1.0, metres), gains)
+        })
+    }
+
+    fn mean(&self, metres: f64, degrees: f64, of: fn(&[f32]) -> f64) -> f64 {
+        self.at(metres, degrees).map(|w| of(&w)).sum::<f64>() / self.0.len() as f64
+    }
+}
+
+/// The mixer's split into bands, at the rate the waves are kept at.
+fn weighed(wave: &[f32], gains: [f32; 3]) -> Vec<f32> {
+    let crossover = Crossover::at(RATE);
+    let gains = crossover.fit(gains);
+    let mut bands = Bands::default();
+    wave.iter()
+        .map(|x| crossover.weigh(&mut bands, *x, gains))
+        .collect()
+}
+
+fn peak(wave: &[f32]) -> f64 {
+    f64::from(wave.iter().fold(0.0f32, |m, p| m.max(p.abs())))
+}
+
+fn db(pascals: f64) -> f64 {
+    20.0 * (pascals / 20e-6).log10()
+}
+
+fn peak_db(wave: &[f32]) -> f64 {
+    db(peak(wave))
+}
+
+/// Over 9 ms from just before the front, as Maher and Shaw did.
+fn level_db(wave: &[f32]) -> f64 {
+    const WINDOW: f64 = 9e-3;
+    let energy: f64 = wave
+        .iter()
+        .take((WINDOW * RATE) as usize)
+        .map(|p| f64::from(*p).powi(2))
+        .sum();
+    db((energy / (WINDOW * RATE)).sqrt())
+}
+
+const GRID: &str = "computed: the same gas on a two-dimensional grid (grid.rs)";
+
+fn solved_guns() -> impl Iterator<Item = (Shots, &'static grid::Solved)> {
+    grid::SOLVED.iter().map(|solved| {
+        let mut gun = sample(M4, 1e3 * solved.barrel, Muzzle::Bare);
+        gun.cartridge = solved.cartridge;
+        (Shots::of(&gun, Muzzle::Bare, 4), solved)
+    })
+}
+
+fn blast_on_a_grid() -> Part {
+    let mut checks = vec![];
+    for (shots, solved) in solved_guns() {
+        let mean = |of: &dyn Fn(&[f32]) -> f64| {
+            shots.0.iter().map(|s| of(&s.wave)).sum::<f64>() / shots.0.len() as f64
+        };
+        checks.push(Check {
+            what: format!("{}, peak", solved.name),
+            ours: mean(&peak_db),
+            reference: solved.peak,
+            within: Within::By(2.0),
+        });
+        for (band, reference) in grid::BANDS.into_iter().zip(solved.exposure) {
+            checks.push(Check {
+                what: format!("{}, {} to {} Hz", solved.name, band.0, band.1),
+                ours: mean(&|w| grid::exposure_db(w, band)),
+                reference,
+                within: Within::By(3.0),
+            });
+        }
+    }
+    Part {
+        heading: "Blast of a bare muzzle over all directions, dB at 1 m",
+        source: GRID.into(),
+        checks,
+    }
+}
+
+fn blast_on_a_grid_by_angle() -> Part {
+    let mut checks = vec![];
+    for (shots, solved) in solved_guns() {
+        for (degrees, reference) in grid::DEGREES.into_iter().zip(solved.around) {
+            checks.push(Check {
+                what: format!("{}, {degrees} degrees", solved.name),
+                ours: shots.mean(1.0, degrees, peak_db),
+                reference,
+                within: Within::By(3.0),
+            });
+        }
+    }
+    Part {
+        heading: "Peak of a bare muzzle's blast by angle, dB at 1 m",
+        source: GRID.into(),
+        checks,
+    }
+}
+
+/// Ten shots of each gun: the extremes lie 3 deviations apart on average.
+fn shot_to_shot() -> Part {
+    let spread = |gun: &Gun| {
+        let shots = Shots::of(gun, gun.muzzle, 10);
+        let peaks: Vec<f64> = shots.at(3.0, 0.0).map(|w| peak(&w)).collect();
+        let mean = peaks.iter().sum::<f64>() / 10.0;
+        let most = peaks.iter().copied().fold(0.0, f64::max);
+        let least = peaks.iter().copied().fold(f64::MAX, f64::min);
+        100.0 * (most - least) / mean
+    };
+    Part {
+        heading: "Loudest less quietest peak of ten shots, % of the mean",
+        source: measured::TEN_SHOTS.into(),
+        checks: [
+            ("Colt M1911A1, .45", sample(M1911, 127.0, Muzzle::Bare), 9.3),
+            (
+                ".308 bolt rifle",
+                sample(REMINGTON_308, 610.0, Muzzle::Bare),
+                16.8,
+            ),
+            ("AR-15, 5.56", ar15(), 13.3),
+        ]
+        .into_iter()
+        .map(|(name, gun, measured)| Check {
+            what: name.into(),
+            ours: spread(&gun),
+            reference: measured,
+            within: Within::Share(0.6),
+        })
+        .collect(),
+    }
+}
+
+fn blast_around_m16() -> Part {
+    let gun = sample(M4, 508.0, Muzzle::FlashHider);
+    let shots = Shots::of(&gun, gun.muzzle, 8);
+    let ours: [f64; 11] = std::array::from_fn(|i| shots.mean(3.67, 15.0 * (i + 1) as f64, peak_db));
+    let mean = |levels: [f64; 11]| levels.iter().sum::<f64>() / 11.0;
+    let (our_mean, their_mean) = (mean(ours), mean(measured::M16_AROUND));
+    let mut checks = vec![Check {
+        what: "mean of all angles".into(),
+        ours: our_mean,
+        reference: their_mean,
+        // The two studies of this rifle lie 3 to 4 dB apart.
+        within: Within::By(4.0),
+    }];
+    checks.extend((0..11).map(|i| Check {
+        what: format!("{} degrees against the mean", 15 * (i + 1)),
+        ours: ours[i] - our_mean,
+        reference: measured::M16_AROUND[i] - their_mean,
+        within: Within::By(2.0),
+    }));
+    Part {
+        heading: "Peak 3.67 m from an M16A4, dB",
+        source: measured::QUANTICO.into(),
+        checks,
+    }
+}
+
+/// That lot as it shot from the 20 inch barrel.
+fn slower_lot() -> Cartridge {
+    Cartridge {
+        test_velocity: 2979.0 * FOOT,
+        ..cartridge::NATO556
+    }
+}
+
+fn muzzle_pressure() -> Part {
+    const PSI: f64 = 6894.76;
+    let lot = slower_lot();
+    let tuned = calibrate(&lot);
+    Part {
+        heading: "Pressure behind an M855 bullet as it leaves, MPa",
+        source: measured::CUT_INCH_BY_INCH.into(),
+        checks: measured::M855_INCH_BY_INCH
+            .iter()
+            .map(|(inches, psi, _, _)| {
+                let exit = burn(&lot, inches * INCH, tuned, NOMINAL);
+                Check {
+                    what: format!("{inches} inch barrel"),
+                    ours: 1e-6 * exit.pressure / (1.0 + lot.charge / (3.0 * lot.bullet_mass)),
+                    reference: 1e-6 * psi * PSI * measured::GAUGE_READS_LOW,
+                    within: Within::Share(0.15),
+                }
+            })
+            .collect(),
+    }
+}
+
+fn speeds_inch_by_inch() -> Part {
+    let table: Vec<(f64, f64)> = measured::M855_INCH_BY_INCH
+        .iter()
+        .map(|r| (r.0, r.2))
+        .collect();
+    speeds(
+        "Muzzle velocity of a slower lot of M855, cut inch by inch",
+        measured::CUT_INCH_BY_INCH,
+        &slower_lot(),
+        &table,
+        // Their own neighbours differ by up to 4 %.
+        0.05,
+    )
+}
+
+fn blast_inch_by_inch() -> Part {
+    let mut gun = sample(M4, 508.0, Muzzle::Bare);
+    let lot: &'static Cartridge = Box::leak(Box::new(slower_lot()));
+    gun.cartridge = lot;
+    Part {
+        heading: "Peak a metre to the left of that barrel, dBA",
+        source: measured::CUT_INCH_BY_INCH.into(),
+        checks: measured::M855_INCH_BY_INCH
+            .iter()
+            .map(|(inches, _, _, level)| {
+                gun.barrel = inches * INCH;
+                Check {
+                    what: format!("{inches} inch barrel"),
+                    ours: Shots::of(&gun, Muzzle::Bare, 3).mean(1.0, 90.0, a_weighted_peak),
+                    reference: *level,
+                    within: Within::By(3.0),
+                }
+            })
+            .collect(),
+    }
+}
+
+/// The peak after the A weighting of IEC 61672: four zeros at nothing, poles
+/// at 20.6 (twice), 107.7, 737.9 and 12,194 Hz (twice).
+fn a_weighted_peak(wave: &[f32]) -> f64 {
+    let pole = |hz: f64| 1.0 - (-std::f64::consts::TAU * hz / RATE).exp();
+    let mut wave: Vec<f64> = wave.iter().map(|p| f64::from(*p)).collect();
+    for (hz, high_pass) in [
+        (20.6, true),
+        (20.6, true),
+        (107.7, true),
+        (737.9, true),
+        (12_194.0, false),
+        (12_194.0, false),
+    ] {
+        let mut low = 0.0;
+        for x in &mut wave {
+            low += pole(hz) * (*x - low);
+            *x = if high_pass { *x - low } else { low };
+        }
+    }
+    const AT_1_KHZ: f64 = 1.2589;
+    db(AT_1_KHZ * wave.iter().fold(0.0f64, |m, p| m.max(p.abs())))
+}
+
+fn blast_around() -> Part {
+    let guns = [
+        sample(REMINGTON_308, 610.0, Muzzle::Bare),
+        sample(REMINGTON_308, 508.0, Muzzle::Bare),
+        sample(PUMP, 470.0, Muzzle::Bare),
+        sample(PYTHON, 102.0, Muzzle::Bare),
+        sample(GLOCK, 114.0, Muzzle::Bare),
+        sample(M1911, 127.0, Muzzle::Bare),
+    ];
+    let mut checks = vec![];
+    for (mut gun, (name, levels)) in guns.into_iter().zip(measured::LEVELS) {
+        if name.starts_with(".223") {
+            gun.cartridge = &cartridge::NATO556;
+        }
+        let shots = Shots::of(&gun, Muzzle::Bare, 3);
+        for (degrees, level) in measured::AZIMUTHS.into_iter().zip(levels) {
+            // The shooter's head and shoulder stand before the last two.
+            if degrees < 170.0 {
+                checks.push(Check {
+                    what: format!("{name}, {degrees} degrees"),
+                    ours: shots.mean(3.0, degrees, level_db),
+                    reference: level,
+                    within: Within::By(3.0),
+                });
+            }
+        }
+    }
+    Part {
+        heading: "Level of the first 9 ms 3 m from the muzzle by angle, dB",
+        source: measured::TEN_GUNS_AROUND.into(),
+        checks,
+    }
+}
+
+fn bench_guns() -> [Gun; 4] {
+    let mut rifle_223 = sample(REMINGTON_308, 610.0, Muzzle::Bare);
+    rifle_223.cartridge = &cartridge::NATO556;
+    [
+        sample(RIMFIRE, 254.0, Muzzle::Bare),
+        sample(RIMFIRE, 533.0, Muzzle::Bare),
+        rifle_223,
+        sample(REMINGTON_308, 610.0, Muzzle::Bare),
+    ]
+}
+
+fn silencer() -> Part {
+    Part {
+        heading: "What a silencer takes off the peak beside the muzzle, dB",
+        source: measured::SILENCERS.into(),
+        checks: bench_guns()
+            .iter()
+            .zip(measured::BESIDE)
+            .map(|(gun, (name, bare, silenced))| {
+                let level = |muzzle| Shots::of(gun, muzzle, 3).mean(0.6, 90.0, peak_db);
+                Check {
+                    what: name.into(),
+                    ours: level(Muzzle::Bare) - level(Muzzle::Suppressor),
+                    reference: bare - silenced,
+                    within: Within::By(4.0),
+                }
+            })
+            .collect(),
+    }
+}
+
+const CRACKING: [(&Cartridge, f64); 3] = [
+    (&cartridge::NATO556, 900.0),
+    (&cartridge::NATO762, 838.0),
+    (&cartridge::BMG50, 850.0),
+];
+/// The sensors stood about this far down the range.
+const DOWN_THE_RANGE: f64 = 100.0;
+
+fn crack_length() -> Part {
+    let mut checks = vec![];
+    for ((cartridge, velocity), (name, factor, power)) in
+        CRACKING.into_iter().zip(measured::CRACK_LENGTHS)
+    {
+        for aside in [3.0, 10.0, 25.0] {
+            let crack =
+                shockwave::crack(cartridge, velocity, DOWN_THE_RANGE, aside, 500.0).unwrap();
+            checks.push(Check {
+                what: format!("{name}, {aside} m aside"),
+                ours: crack.duration * 1e6,
+                reference: factor * aside.powf(power),
+                within: Within::Share(0.15),
+            });
+        }
+    }
+    Part {
+        heading: "Length of a passing bullet's crack, microseconds",
+        source: measured::CRACKS.into(),
+        checks,
+    }
+}
+
+/// A shock's strength is what makes the wave grow longer as it goes: both
+/// ends run from the middle at half `NONLINEARITY * p / (rho c^2)` of the
+/// speed of sound each, along rays that leave the path at the shock's angle.
+fn crack_strength() -> Part {
+    let mut checks = vec![];
+    for ((cartridge, velocity), (name, factor, power)) in
+        CRACKING.into_iter().zip(measured::CRACK_LENGTHS)
+    {
+        for aside in [3.0, 10.0, 25.0] {
+            let crack =
+                shockwave::crack(cartridge, velocity, DOWN_THE_RANGE, aside, 500.0).unwrap();
+            let growth_per_metre =
+                1e-6 * factor * power * aside.powf(power - 1.0) * aside / crack.distance;
+            let pascals =
+                air::DENSITY * air::SOUND_SPEED.powi(3) / air::NONLINEARITY * growth_per_metre;
+            checks.push(Check {
+                what: format!("{name}, {aside} m aside"),
+                ours: db(crack.peak),
+                reference: db(pascals),
+                // The slope of a fit to 196 shots is less sure than the fit.
+                within: Within::By(4.0),
+            });
+        }
+    }
+    Part {
+        heading: "Peak of a passing bullet's crack, dB, from how the measured length grows",
+        source: measured::CRACKS.into(),
+        checks,
+    }
+}
+
+fn crack_arrival() -> Part {
+    const LOSS: f64 = 0.0011;
+    let mut checks = vec![];
+    for (ahead, aside) in [(30.0, 1.0), (100.0, 5.0), (200.0, 40.0), (300.0, 10.0)] {
+        let crack = shockwave::crack(&cartridge::NATO556, 900.0, ahead, aside, 500.0).unwrap();
+        checks.push(Check {
+            what: format!("{ahead} m down the range, {aside} m aside"),
+            ours: 1e3 * (crack.made_after + crack.distance / air::SOUND_SPEED),
+            reference: 1e3 * exact::first_crack(900.0, LOSS, ahead, aside),
+            within: Within::By(0.2),
+        });
+    }
+    Part {
+        heading: "When a 5.56 bullet's crack arrives, ms after the shot",
+        source: "exact: the quickest way over any point of the bullet's path".into(),
+        checks,
+    }
+}
+
+/// The pitch the standard means by an octave's round name.
+fn exact_octave(hz: f64) -> f64 {
+    1e3 * 10f64.powf(0.3 * (hz / 1e3).log2().round())
+}
+
+fn air_tones() -> Part {
+    let mut checks = vec![];
+    for (celsius, humidity, row) in measured::AIR_TABLE {
+        for (hz, published) in OCTAVES.into_iter().zip(row) {
+            checks.push(Check {
+                what: format!("{celsius} C, {humidity} %, {hz} Hz"),
+                ours: 1e3 * air::absorption_in(celsius + 273.15, humidity, exact_octave(hz)),
+                reference: published,
+                within: Within::By(0.06 + 0.01 * published),
+            });
+        }
+    }
+    Part {
+        heading: "What the air takes, dB/km",
+        source: format!("{}, table 2", measured::AIR),
+        checks,
+    }
+}
+
+fn loss_played(gains: [f32; 3], hz: f64) -> f64 {
+    let rate = f64::from(OUTPUT_RATE);
+    let crossover = Crossover::at(rate);
+    -20.0 * f64::from(crossover.response(crossover.fit(gains), hz, rate)).log10()
+}
+
+fn air_played() -> Part {
+    let mut checks = vec![];
+    for metres in [50.0, 200.0, 500.0] {
+        let (kept, rest) = aged_for(metres);
+        let mut click = vec![0.0; 401];
+        click[200] = 1.0;
+        let click = air::absorb(&click, kept);
+        for hz in OCTAVES {
+            checks.push(Check {
+                what: format!("{metres} m, {hz} Hz"),
+                ours: exact::loss_db(&click, hz) + loss_played(rest, hz),
+                reference: metres * air::absorption_db_per_m(hz),
+                within: Within::By(2.0 + 0.1 * metres * air::absorption_db_per_m(hz)),
+            });
+        }
+    }
+    Part {
+        heading: "What the air takes of each octave of a blast as played, dB",
+        source: "exact: ISO 9613-1 at that pitch".into(),
+        checks,
+    }
+}
+
+/// A round's blast is kept at a few distances and played from the nearest.
+fn ageing_steps() -> Part {
+    let gun = ar15();
+    let shot = blast::fire(
+        &gun,
+        gun.muzzle,
+        calibrate(gun.cartridge),
+        true,
+        &mut Rng::new(3),
+    );
+    let at = |metres: f64| peak_db(&blast::travel(&shot.wave, 1.0, metres));
+    Part {
+        heading: "Peak of a 5.56 blast played from the nearest kept distance, dB",
+        source: "exact: the same blast aged to that very distance".into(),
+        checks: [2.8, 11.0, 45.0, 90.0, 360.0]
+            .into_iter()
+            .map(|metres| Check {
+                what: format!("{metres} m"),
+                ours: at(aged_for(metres).0),
+                reference: at(metres),
+                within: Within::By(1.0),
+            })
+            .collect(),
+    }
+}
+
+fn edges() -> Part {
+    let mut checks = vec![];
+    for (name, screen) in [
+        (
+            "just hidden",
+            Screen {
+                gun: (10.0, 0.1),
+                listener: (5.0, 0.1),
+            },
+        ),
+        (
+            "low wall",
+            Screen {
+                gun: (15.0, 0.5),
+                listener: (2.0, 0.5),
+            },
+        ),
+        (
+            "round a corner",
+            Screen {
+                gun: (8.0, 2.0),
+                listener: (6.0, 2.0),
+            },
+        ),
+        (
+            "over a house",
+            Screen {
+                gun: (20.0, 6.0),
+                listener: (12.0, 6.0),
+            },
+        ),
+        (
+            "right behind",
+            Screen {
+                gun: (3.0, 4.0),
+                listener: (1.0, 4.0),
+            },
+        ),
+    ] {
+        let below = |away: f64, down: f64| [away as f32, 0.0, -down as f32];
+        let (gun, listener) = (screen.gun, screen.listener);
+        let gains = diffraction(
+            below(-gun.0, gun.1),
+            [0.0; 3],
+            below(listener.0, listener.1),
+        )
+        .map(|g| g * screen.straight() as f32);
+        for hz in OCTAVES {
+            checks.push(Check {
+                what: format!("{name}, {hz} Hz"),
+                ours: loss_played(gains, hz),
+                reference: -screen.loss_db(hz),
+                within: Within::By(3.0),
+            });
+        }
+    }
+    Part {
+        heading: "What an edge in the way takes, dB",
+        source: "exact: a point source by a rigid half plane (Svensson and others 1999)".into(),
+        checks,
+    }
+}
+
+/// Energy through the gaps of a real building, between the bands' figures.
+fn leaked(hz: f64) -> f64 {
+    let [low, middle, high] = LEAKS_DB.map(f64::from);
+    let [a, b, c] = air::BANDS_HZ.map(f64::log2);
+    let at = hz.log2().clamp(a, c);
+    let db = if at < b {
+        low + (middle - low) * (at - a) / (b - a)
+    } else {
+        middle + (high - middle) * (at - b) / (c - b)
+    };
+    10f64.powf(-db / 10.0)
+}
+
+fn walls() -> Part {
+    let ours = [
+        (Material::Concrete, 0.103),
+        (Material::Brick, 0.125),
+        (Material::Glass, 0.006),
+        (Material::Wood, 0.020),
+        (Material::Plaster, 0.124),
+    ];
+    let mut checks = vec![];
+    for ((material, thickness), (name, losses)) in ours.into_iter().zip(measured::TRANSMISSION) {
+        for (hz, loss) in OCTAVES.into_iter().zip(losses) {
+            let sealed = 10f64.powf(-loss / 10.0);
+            checks.push(Check {
+                what: format!("{name}, {hz} Hz"),
+                ours: loss_played(through(material, thickness), hz),
+                reference: -10.0 * (sealed + leaked(hz)).log10(),
+                within: Within::By(5.0),
+            });
+        }
+    }
+    Part {
+        heading: "What a wall takes with the leaks of a real building, dB",
+        source: format!("{}, table 5.2", measured::WALLS),
+        checks,
+    }
+}
+
+const GUN: Vec3 = [1.2, 2.0, 0.2];
+const AIM: Vec3 = [0.0, 1.0, 0.0];
+
+fn halls() -> [Hall; 4] {
+    [
+        Hall {
+            name: "bedroom",
+            walls: [2.4, 1.6, 2.8, 1.9, 1.0, 1.6].map(Some),
+            material: Material::Plaster,
+            floor: Material::Wood,
+        },
+        Hall {
+            name: "lobby",
+            walls: [7.0, 6.0, 9.0, 5.0, 3.0, 1.6].map(Some),
+            material: Material::Plaster,
+            floor: Material::Stone,
+        },
+        Hall {
+            name: "garage",
+            walls: [18.0, 11.0, 24.0, 15.0, 1.4, 1.6].map(Some),
+            material: Material::Concrete,
+            floor: Material::Concrete,
+        },
+        Hall {
+            name: "street",
+            walls: [Some(9.0), Some(13.0), None, None, None, Some(1.6)],
+            material: Material::Brick,
+            floor: Material::Asphalt,
+        },
+    ]
+}
+
+/// The place's share of the sound: energy per band against the direct
+/// sound's, in windows after it, and how long it takes to die away.
+fn rooms() -> Part {
+    let gun = *gun(REMINGTON_308).unwrap();
+    let tuned = calibrate(gun.cartridge);
+    let mut rng = Rng::new(5);
+    // Rough walls smear every round differently.
+    let rounds: [Round; 6] =
+        std::array::from_fn(|_| Round::bake(&gun, Muzzle::Bare, tuned, true, &mut rng));
+    let lean = Directivity::new(Muzzle::Bare);
+    let mut checks = vec![];
+    let heard: Vec<_> = std::thread::scope(|scope| {
+        let running = halls().map(|hall| {
+            let (gun, rounds, lean) = (&gun, &rounds, &lean);
+            scope.spawn(move || {
+                let traced = exact::traced(&hall, GUN, AIM, lean);
+                let shots = rounds.each_ref().map(|round| played(&hall, gun, round));
+                let bins = shots.iter().map(Vec::len).min().unwrap_or(0);
+                let mean = |i: usize, b: usize| {
+                    shots.iter().map(|s| s[i][b]).sum::<f64>() / shots.len() as f64
+                };
+                let ours: Vec<[f64; 3]> = (0..bins)
+                    .map(|i| std::array::from_fn(|b| mean(i, b)))
+                    .collect();
+                (hall, ours, traced)
+            })
+        });
+        running
+            .into_iter()
+            .map(|r| r.join().expect("a hall panicked"))
+            .collect()
+    });
+    for (hall, ours, traced) in heard {
+        let ahead = lean.towards(-GUN[1] / exact::metres(GUN) as f32);
+        let direct = (f64::from(ahead) / exact::metres(GUN)).powi(2);
+        let start = (exact::metres(GUN) / air::SOUND_SPEED / BIN) as usize;
+        let reference: Vec<[f64; 3]> = traced[start..]
+            .iter()
+            .map(|e| std::array::from_fn(|b| e[b] / direct))
+            .collect();
+        for (b, band) in ["bass", "middle", "treble"].into_iter().enumerate() {
+            for (from, to) in [(0.012, 0.05), (0.05, 0.15), (0.15, 0.4)] {
+                let within = |e: &[[f64; 3]]| {
+                    let sum: f64 = e[(from / BIN) as usize..(to / BIN) as usize]
+                        .iter()
+                        .map(|e| e[b])
+                        .sum();
+                    10.0 * sum.max(1e-12).log10()
+                };
+                let (ours, reference) = (within(&ours), within(&reference));
+                if reference > -45.0 {
+                    checks.push(Check {
+                        what: format!(
+                            "{}, {band}, {:.0} to {:.0} ms",
+                            hall.name,
+                            from * 1e3,
+                            to * 1e3
+                        ),
+                        ours,
+                        reference,
+                        within: Within::By(3.0),
+                    });
+                }
+            }
+        }
+    }
+    Part {
+        heading: "What a place adds to the direct sound, dB against it",
+        source: "exact: 400,000 rays traced through the same place".into(),
+        checks,
+    }
+}
+
+fn listener() -> Listener {
+    Listener {
+        position: [0.0; 3],
+        right: [1.0, 0.0, 0.0],
+        ahead: AIM,
+    }
+}
+
+/// Energy per band and bin after the direct sound, which counts 1.
+fn played(hall: &Hall, gun: &Gun, round: &Round) -> Vec<[f64; 3]> {
+    let site = Site::new(boxed([0.0; 3], hall.walls, hall.material, hall.floor));
+    let shot = Shot {
+        gun,
+        round,
+        muzzle: GUN,
+        aim: AIM,
+        range: 300.0,
+        own: false,
+        at: 0.0,
+    };
+    let mut voices: Vec<Voice> = vec![];
+    compose(
+        &shot,
+        &listener(),
+        &site,
+        &Between::Nothing,
+        &mut Rng::new(6),
+        |v| voices.push(v),
+    );
+    let bands = |voices: &[Voice]| {
+        let mut mixer = Mixer::microphone();
+        mixer.enter(Place::new(&site.room));
+        voices.iter().for_each(|v| mixer.play(v.clone()));
+        let mut out = vec![[0.0f32; 2]; 48_000];
+        mixer.render(&mut out);
+        in_bands(&out)
+    };
+    let direct = bands(&voices[..1]);
+    let all_round = head_all_round();
+    let direct: [f64; 3] =
+        std::array::from_fn(|b| direct.iter().map(|e| e[b]).sum::<f64>() * all_round[b]);
+    let start = (exact::metres(GUN) / air::SOUND_SPEED / BIN) as usize;
+    bands(&voices)[start..]
+        .iter()
+        .map(|e| std::array::from_fn(|b| e[b] / direct[b]))
+        .collect()
+}
+
+/// What the head does to sound from all sides against what it did to the
+/// direct sound: the rays are counted by a bare microphone.
+fn head_all_round() -> [f64; 3] {
+    let from = GUN.map(|x| x / exact::metres(GUN) as f32);
+    let head = Head::new(&listener());
+    let energy = |from: Vec3| -> [f64; 3] {
+        let Destination::Ears(ears) = head.ears(from, [1.0; 3]) else {
+            panic!("a head has ears");
+        };
+        std::array::from_fn(|b| ears.iter().map(|(_, g)| f64::from(g[b]).powi(2)).sum())
+    };
+    let here = energy(from);
+    let mut mean = [0.0; 3];
+    for i in 0..DIRECTIONS {
+        for (m, e) in mean.iter_mut().zip(energy(direction(i))) {
+            *m += e / DIRECTIONS as f64;
+        }
+    }
+    std::array::from_fn(|b| mean[b] / here[b])
+}
+
+/// Energy of both ears per bin in an octave round each of the bands' pitches.
+fn in_bands(frames: &[[f32; 2]]) -> Vec<[f64; 3]> {
+    let mut energy = vec![[0.0f64; 3]; (1.0 / BIN) as usize];
+    let bin = (BIN * f64::from(OUTPUT_RATE)) as usize;
+    for (b, hz) in air::BANDS_HZ.into_iter().enumerate() {
+        for ear in 0..2 {
+            let mut octave = [Octave::at(hz); 2];
+            for (i, frame) in frames.iter().enumerate() {
+                let x = octave
+                    .iter_mut()
+                    .fold(f64::from(frame[ear]), |x, o| o.pass(x));
+                if let Some(e) = energy.get_mut(i / bin) {
+                    e[b] += x * x;
+                }
+            }
+        }
+    }
+    energy
+}
+
+/// A two-pole band pass an octave and a half wide; two make an octave.
+#[derive(Clone, Copy)]
+struct Octave {
+    gain: f64,
+    back: [f64; 2],
+    past: [f64; 4],
+}
+
+impl Octave {
+    fn at(hz: f64) -> Self {
+        const QUALITY: f64 = 0.9;
+        let turn = std::f64::consts::TAU * hz / f64::from(OUTPUT_RATE);
+        let alpha = turn.sin() / (2.0 * QUALITY);
+        Self {
+            gain: alpha / (1.0 + alpha),
+            back: [
+                -2.0 * turn.cos() / (1.0 + alpha),
+                (1.0 - alpha) / (1.0 + alpha),
+            ],
+            past: [0.0; 4],
+        }
+    }
+
+    fn pass(&mut self, x: f64) -> f64 {
+        let [x1, x2, y1, y2] = self.past;
+        let y = self.gain * (x - x2) - self.back[0] * y1 - self.back[1] * y2;
+        self.past = [x, x1, y, y1];
+        y
+    }
+}
