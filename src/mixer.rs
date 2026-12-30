@@ -228,12 +228,32 @@ pub struct Playing {
     pace: Option<f32>,
     /// Whether it goes into the finer frames, and is fitted to them.
     is_fine: bool,
+    /// The [`Due`] it belongs to, if any.
+    shot: u32,
+}
+
+/// A shot that waits for its beat. That is some of the world's time, and grows
+/// long for the listener when the world slows down meanwhile.
+#[derive(Clone, Copy)]
+pub struct Due {
+    /// As its voices are told by [`Playing::of`].
+    pub shot: u32,
+    /// The frame it is fired at.
+    pub at: f64,
+    /// By when the listener is to have it, frames of theirs from now on. Then
+    /// it is fired earlier, with all that comes of it.
+    pub within: f64,
 }
 
 impl Playing {
     /// The frame it arrives at.
     pub fn at(&self) -> f64 {
         self.voice.at
+    }
+
+    pub fn of(mut self, shot: u32) -> Self {
+        self.shot = shot;
+        self
     }
 
     pub fn put_back(&mut self, frames: f64) {
@@ -313,6 +333,7 @@ impl From<Voice> for Playing {
             loud,
             pace: None,
             is_fine,
+            shot: 0,
             voice,
             ears,
             bands: [Bands::default(); 2],
@@ -347,6 +368,9 @@ pub struct Mixer {
     now: u64,
     crossover: Crossover,
     coming: BinaryHeap<Coming>,
+    /// The shots not fired yet, by the listener's frames in `listened`.
+    due: Vec<Due>,
+    listened: f64,
     playing: Vec<Playing>,
     /// The place the listener is in, last; the ones they left ring out.
     places: Vec<Place>,
@@ -386,6 +410,8 @@ impl Mixer {
             now: 0,
             crossover: Crossover::at(f64::from(OUTPUT_RATE)),
             coming: BinaryHeap::with_capacity(MOST_COMING),
+            due: Vec::with_capacity(MOST_DUE),
+            listened: 0.0,
             playing: Vec::with_capacity(MOST_VOICES),
             places: Vec::with_capacity(PLACES + LEAVING),
             beyond: Vec::with_capacity(PLACES_BEYOND + LEAVING),
@@ -464,6 +490,45 @@ impl Mixer {
         }
     }
 
+    /// Tells of a shot before its voices, for it not to come too late when the
+    /// world slows down.
+    pub fn expect(&mut self, due: Due) {
+        if self.due.len() < MOST_DUE && due.at > self.now as f64 {
+            self.due.push(Due {
+                within: due.within + self.listened,
+                ..due
+            });
+        }
+    }
+
+    /// Fires earlier what would be too late at the pace the world has now.
+    fn hurry(&mut self) {
+        /// Less than this is left for the next time, the listener's frames.
+        const LITTLE: f64 = 24.0;
+        let (now, pace) = (self.now as f64, f64::from(self.pace.now()));
+        self.due.retain(|due| due.at > now);
+        let mut earlier = [0.0; MOST_DUE];
+        for (due, earlier) in self.due.iter_mut().zip(&mut earlier) {
+            let left = (due.within - self.listened).max(0.0);
+            let too_long = due.at - (now + pace * left);
+            if too_long > LITTLE * pace {
+                due.at -= too_long;
+                *earlier = too_long;
+            }
+        }
+        if earlier.iter().all(|by| *by == 0.0) {
+            return;
+        }
+        let mut coming = std::mem::take(&mut self.coming).into_vec();
+        for Coming(playing) in coming.iter_mut().filter(|c| c.0.shot != 0) {
+            let of = self.due.iter().position(|due| due.shot == playing.shot);
+            if let Some(i) = of {
+                playing.voice.at -= earlier[i];
+            }
+        }
+        self.coming = BinaryHeap::from(coming);
+    }
+
     /// Takes up what arrives before `end`; when that is too much, instead of
     /// the faintest.
     fn take_up(&mut self, end: u64) {
@@ -495,6 +560,7 @@ impl Mixer {
 
     /// Drops all that is on its way and lets nothing ring on.
     pub fn hush(&mut self) {
+        self.due.clear();
         while let Some(Coming(playing)) = self.coming.pop() {
             self.discard(Spent::Wave(playing.voice.wave));
         }
@@ -574,10 +640,12 @@ impl Mixer {
                 self.still = self.still.saturating_add(count);
             } else {
                 self.still = 0;
+                self.hurry();
                 let fine = &mut fine[..FINER * new];
                 let has_fine = self.make(&mut world[..new], fine);
                 let fine = if has_fine { &*fine } else { &[] };
                 self.pace.play(&world[..new], fine, block);
+                self.listened += count as f64;
             }
             if let Some(ears) = self.ears.as_mut().filter(|_| !rests) {
                 ears.set_pace(self.pace.now());
@@ -634,7 +702,7 @@ impl Mixer {
             }
             for beyond in &mut self.beyond {
                 beyond.turn(self.pace.now(), self.right, &self.crossover);
-                beyond.add(&self.crossover, block);
+                beyond.add(self.pace.now(), &self.crossover, block);
             }
             self.let_go();
             self.now = end;
@@ -751,6 +819,8 @@ fn read(wave: &[f32], begin: f32, frames: usize, mut each: impl FnMut(usize, f32
 }
 
 const LINES: usize = 16;
+/// How many shots at once may wait for their beat.
+const MOST_DUE: usize = 32;
 /// How many places at once may be fading out.
 const LEAVING: usize = 3;
 
@@ -819,10 +889,12 @@ impl Heard {
         }
     }
 
-    fn follow(&mut self, wanted: &Self) {
-        /// Of the way to where it is to be, a block.
-        const FOLLOWS: f32 = 0.2;
-        let follow = |now: &mut f32, wanted: f32| *now += FOLLOWS * (wanted - *now);
+    /// Goes to where it is to be for `frames` of the listener's.
+    fn follow(&mut self, wanted: &Self, frames: f32) {
+        /// It is as good as there after a few times this many.
+        const SOON: f32 = 0.012 * OUTPUT_RATE as f32;
+        let share = 1.0 - (-frames / SOON).exp();
+        let follow = |now: &mut f32, wanted: f32| *now += share * (wanted - *now);
         for ((late, gains), wanted) in self.ears.iter_mut().zip(wanted.ears) {
             follow(late, wanted.0);
             (gains.iter_mut().zip(wanted.1)).for_each(|(now, wanted)| follow(now, wanted));
@@ -865,12 +937,12 @@ impl Beyond {
         }
     }
 
-    fn add(&mut self, crossover: &Crossover, block: &mut [[f32; 2]]) {
+    fn add(&mut self, pace: f32, crossover: &Crossover, block: &mut [[f32; 2]]) {
         if self.place.asleep {
             self.now = self.towards;
         }
         let was = self.now;
-        self.now.follow(&self.towards);
+        (self.now).follow(&self.towards, block.len() as f32 / pace);
         let mut heard = [[0.0; 2]; BLOCK];
         let is_sent = std::mem::take(&mut self.is_sent);
         let send = is_sent.then_some(&self.send[..block.len()]);
@@ -888,9 +960,10 @@ impl Beyond {
             *alike = std::f32::consts::FRAC_1_SQRT_2 * (heard[0] + heard[1]);
         }
         let [both, each] = self.now.parts;
+        let long = block.len() as f32;
         for (i, (frame, heard)) in block.iter_mut().zip(heard).enumerate() {
             let apart = std::f32::consts::FRAC_1_SQRT_2 * (heard[0] - heard[1]);
-            let part = (i + 1) as f32 / BLOCK as f32;
+            let part = (i + 1) as f32 / long;
             for (ear, own) in [apart, -apart].into_iter().enumerate() {
                 let (late, gains) = self.now.ears[ear];
                 let late = was.ears[ear].0 + part * (late - was.ears[ear].0);
@@ -1482,6 +1555,40 @@ mod tests {
         assert!(mixer.is_silent());
         mixer.render(&mut out);
         assert!(out.iter().flatten().all(|x| *x == 0.0));
+    }
+
+    /// The world slows down while a shot waits: it comes when it was to for the
+    /// listener, and what comes of it as long after it as ever.
+    #[test]
+    fn a_shot_that_waits_is_not_held_up_by_slow_motion() {
+        let heard = |is_due: bool| -> Vec<usize> {
+            let mut mixer = Mixer::microphone();
+            mixer.render(&mut vec![[0.0; 2]; 480]);
+            let at = mixer.now() as f64 + 3_360.0;
+            if is_due {
+                mixer.expect(Due {
+                    shot: 7,
+                    at,
+                    within: 3_840.0,
+                });
+            }
+            for after in [0.0, 400.0] {
+                let voice = plain(vec![1.0; 4], at + after, 1.0);
+                mixer.play(Playing::from(voice).of(7));
+            }
+            mixer.set_pace(0.25);
+            let mut out = vec![[0.0f32; 2]; 24_000];
+            out.chunks_mut(480).for_each(|block| mixer.render(block));
+            let loud = |x: &[f32; 2]| x[0].abs() > 0.4;
+            let first = out.iter().position(loud).unwrap();
+            let second = first + 400 + out[first + 400..].iter().position(loud).unwrap();
+            vec![first, second]
+        };
+        let (late, in_time) = (heard(false), heard(true));
+        assert!(late[0] > 12_000, "{late:?}");
+        assert!((3_600..4_100).contains(&in_time[0]), "{in_time:?}");
+        let apart = [&late, &in_time].map(|heard| heard[1] - heard[0]);
+        assert!(apart[0].abs_diff(apart[1]) < 8, "{apart:?}");
     }
 
     /// At a fifth of the pace 30 kHz in the air is a tone of 6 kHz, and
