@@ -23,7 +23,7 @@ const MOST_COMING: usize = 4096;
 const DROWNED: f32 = 3e-4;
 const PLACES: usize = 3;
 /// Places heard from outside at once.
-pub const PLACES_BEYOND: usize = 4;
+pub const PLACES_BEYOND: usize = 8;
 
 /// One wave on its way to the listener.
 #[derive(Clone)]
@@ -356,10 +356,13 @@ impl Mixer {
     }
 
     /// A place that guns are heard in from outside, by the number that their
-    /// voices name it by. Beyond [`PLACES_BEYOND`] the first to come goes.
+    /// voices name it by: it takes over from the one that had it. Beyond
+    /// [`PLACES_BEYOND`] the first to come goes.
     pub fn enter_beyond(&mut self, number: u32, place: Place) {
-        if self.beyond.len() == PLACES_BEYOND {
-            let left = self.beyond.remove(0);
+        let had = self.beyond.iter().position(|b| b.number == number);
+        let goes = had.or((self.beyond.len() == PLACES_BEYOND).then_some(0));
+        if let Some(goes) = goes {
+            let left = self.beyond.remove(goes);
             self.discard(Spent::Place(left.place));
         }
         self.beyond.push(Beyond::new(number, place));
@@ -776,6 +779,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn each_band_goes_by_its_own_gain() {
+        let rate = f64::from(OUTPUT_RATE);
+        let c = Crossover::at(rate);
+        for gains in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            for hz in air::BANDS_HZ {
+                let mut state = Bands::default();
+                let turn = std::f64::consts::TAU * hz / rate;
+                let energy: f32 = (0..48_000)
+                    .map(|i| c.weigh(&mut state, (turn * f64::from(i)).sin() as f32, gains))
+                    .skip(24_000)
+                    .map(|x| x * x)
+                    .sum();
+                let got = (energy / 12_000.0).sqrt();
+                let wanted = c.response(gains, hz, rate);
+                assert!((got - wanted).abs() < 0.01, "{hz} Hz: {got} {wanted}");
+            }
+        }
+    }
+
     /// The bands' middles come out as asked, however steeply they fall.
     #[test]
     fn fitted_gains_give_what_was_asked() {
@@ -847,6 +870,49 @@ mod tests {
         mixer.render(&mut out);
         let peak = out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!(peak > 50.0, "{peak}");
+    }
+
+    #[test]
+    fn what_a_loud_voice_drowns_is_let_go() {
+        let mut mixer = Mixer::microphone();
+        let mut hear = |gain: f32| {
+            mixer.play(Voice {
+                wave: vec![1.0; 9600].into(),
+                at: 0.0,
+                into: Destination::Ears([(0.0, [gain; 3]); 2]),
+            });
+            mixer.render(&mut [[0.0; 2]; BLOCK]);
+            mixer.playing.len()
+        };
+        assert_eq!([1.0, 1e-5, 1e-2].map(&mut hear), [1, 1, 2]);
+    }
+
+    #[test]
+    fn a_place_next_door_takes_over_the_number_of_another() {
+        let mut mixer = Mixer::microphone();
+        for number in [0, 1, 0] {
+            mixer.enter_beyond(number, Place::new(&Room::OPEN));
+        }
+        assert_eq!((mixer.beyond.len(), mixer.spent.len()), (2, 1));
+        for number in 0..2 * PLACES_BEYOND as u32 {
+            mixer.enter_beyond(number, Place::new(&Room::OPEN));
+        }
+        assert_eq!(mixer.beyond.len(), PLACES_BEYOND);
+    }
+
+    #[test]
+    fn a_place_goes_to_sleep_once_it_has_rung_out() {
+        let around = boxed([0.0; 3], [Some(4.0); 6], Material::Brick, Material::Brick);
+        let mut place = Place::new(&Room::of(&around));
+        let mut block = [[0.0; 2]; BLOCK];
+        place.add(Some(&[1.0; BLOCK]), &mut block);
+        let mut heard = 0;
+        while !place.asleep {
+            place.add(None, &mut block);
+            heard += BLOCK as u32;
+            assert!(heard < 20 * OUTPUT_RATE);
+        }
+        assert!(heard > OUTPUT_RATE / 2, "{heard}");
     }
 
     /// Two guns in two places, the nearer heard first though it fired last.
