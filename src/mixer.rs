@@ -1116,7 +1116,6 @@ impl Place {
         let rate = OUTPUT_RATE as f32;
         let crossover = Crossover::at(f64::from(OUTPUT_RATE));
         let lengths = Self::lengths(room);
-        let [_, mean_length] = Self::delays(room);
         // An exponential decay's energy comes 1/13.8 of its length after its
         // start on average.
         let decay = room.lateness.map(|late| (13.8 * late).clamp(0.05, 12.0));
@@ -1129,9 +1128,15 @@ impl Place {
                 bands: Bands::default(),
             }
         });
+        // A line gives back what it kept once, twice and so on: that has to come
+        // to all that the room rings with.
+        let returned: [f32; 3] = std::array::from_fn(|b| {
+            let once = |line: &Line| size(line.kept, crossover.tones[b]).powi(2);
+            lines.iter().map(once).sum::<f32>() / LINES as f32
+        });
         Self {
             gains: crossover.fit(std::array::from_fn(|b| {
-                (room.ringing[b] * 13.8 * mean_length / decay[b]).sqrt()
+                (room.ringing[b] * (1.0 / returned[b].max(f32::MIN_POSITIVE) - 1.0)).sqrt()
             })),
             crossover,
             lines: lines.into(),
@@ -1375,6 +1380,35 @@ mod tests {
                 assert!((got / wanted - 1.0).abs() < 0.03, "{hz} Hz: {got} {wanted}");
             }
         }
+    }
+
+    #[test]
+    fn a_place_gives_back_the_treble_that_its_room_rings_with() {
+        let street = boxed(
+            [0.0; 3],
+            [Some(7.0), Some(5.0), None, None, None, Some(1.6)],
+            Material::Brick,
+            Material::Asphalt,
+        );
+        let room = Room::of(&street);
+        // From 7 to 9 kHz: one pitch alone the lines may miss.
+        let sweep: Vec<f32> = (0..40 * BLOCK)
+            .map(|i| {
+                let part = i as f32 / (40 * BLOCK) as f32;
+                let turns = (7_000.0 + 1_000.0 * part) * i as f32 / OUTPUT_RATE as f32;
+                (std::f32::consts::TAU * turns.fract()).sin()
+            })
+            .collect();
+        let energy = |sound: &[f32]| sound.iter().map(|x| x * x).sum::<f32>();
+        let mut place = Place::new(&room);
+        let mut rung = 0.0;
+        for i in 0..800 {
+            let mut block = [[0.0f32; 2]; BLOCK];
+            place.add(sweep.get(i * BLOCK..(i + 1) * BLOCK), &mut block);
+            rung += 0.5 * energy(block.as_flattened());
+        }
+        let off = 10.0 * (rung / energy(&sweep) / room.ringing[2]).log10();
+        assert!(off.abs() < 1.0, "{off} dB");
     }
 
     /// What comes out of a place has the energy and the lateness its room
