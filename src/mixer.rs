@@ -4,16 +4,23 @@
 //! [`Mixer::render`] neither allocates nor frees: what it is done with waits
 //! in [`Mixer::spent`] for another thread to drop.
 
-use std::sync::Arc;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::sync::{Arc, LazyLock};
 
 use crate::air;
 use crate::ears::Ears;
+use crate::pace::Pace;
 use crate::room::{RINGS_AFTER, Room};
 
 /// Frames a second played; waves are kept at twice this.
 pub const OUTPUT_RATE: u32 = 48_000;
 const PER_FRAME: f32 = 2.0;
-const MOST_VOICES: usize = 192;
+/// Voices heard at once, and those that are still on their way.
+const MOST_VOICES: usize = 256;
+const MOST_COMING: usize = 4096;
+/// A voice this much weaker than the strongest of now is not heard.
+const DROWNED: f32 = 3e-4;
 const PLACES: usize = 3;
 /// Places heard from outside at once.
 pub const PLACES_BEYOND: usize = 4;
@@ -129,22 +136,82 @@ impl Crossover {
     }
 }
 
-struct Playing {
+/// A voice worked out for the mixer to take up at once.
+pub struct Playing {
     voice: Voice,
     bands: [Bands; 2],
     /// The highest of its gains.
     loud: f32,
 }
 
+impl Playing {
+    /// The frame it arrives at.
+    pub fn at(&self) -> f64 {
+        self.voice.at
+    }
+
+    pub fn put_back(&mut self, frames: f64) {
+        self.voice.at += frames;
+    }
+}
+
+impl From<Voice> for Playing {
+    fn from(mut voice: Voice) -> Self {
+        static OURS: LazyLock<Crossover> = LazyLock::new(|| Crossover::at(f64::from(OUTPUT_RATE)));
+        let crossover = &*OURS;
+        let loud = voice.into.loud();
+        let fit = |gains: &mut [f32; 3]| *gains = crossover.fit(*gains);
+        match &mut voice.into {
+            Destination::Ears(ears) => ears.iter_mut().for_each(|(_, gains)| fit(gains)),
+            Destination::Place(gains) => fit(gains),
+            Destination::Beyond { gains, ears, .. } => {
+                fit(gains);
+                ears.iter_mut().for_each(fit);
+            }
+        }
+        Self {
+            loud,
+            voice,
+            bands: [Bands::default(); 2],
+        }
+    }
+}
+
+/// In a heap of these the first to arrive is on top.
+struct Coming(Playing);
+
+impl Ord for Coming {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.0.voice.at.total_cmp(&self.0.voice.at)
+    }
+}
+
+impl PartialOrd for Coming {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Coming {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Coming {}
+
 pub struct Mixer {
     now: u64,
     crossover: Crossover,
+    coming: BinaryHeap<Coming>,
     playing: Vec<Playing>,
     /// The place the listener is in, last; the ones they left ring out.
     places: Vec<Place>,
     /// The places heard from outside.
     beyond: Vec<Beyond>,
     send: Vec<f32>,
+    world: Vec<[f32; 2]>,
+    pace: Pace,
     /// `None` to put out the pressure itself, in pascals.
     ears: Option<Ears>,
     /// Waves and places finished with, to be dropped by another thread.
@@ -167,12 +234,15 @@ impl Mixer {
         Self {
             now: 0,
             crossover: Crossover::at(f64::from(OUTPUT_RATE)),
+            coming: BinaryHeap::with_capacity(MOST_COMING),
             playing: Vec::with_capacity(MOST_VOICES),
             places: Vec::with_capacity(PLACES + 1),
             beyond: Vec::with_capacity(PLACES_BEYOND + 1),
             send: vec![0.0; BLOCK],
+            world: vec![[0.0; 2]; BLOCK],
+            pace: Pace::new(BLOCK),
             ears: Some(Ears::new()),
-            spent: Vec::with_capacity(4 * MOST_VOICES),
+            spent: Vec::with_capacity(MOST_COMING),
         }
     }
 
@@ -192,7 +262,13 @@ impl Mixer {
         }
     }
 
-    /// The frame the next [`Self::render`] starts with.
+    /// How fast the world runs against the listener's time, from 1 down: it
+    /// glides there. At 0 it stands still, unheard.
+    pub fn set_pace(&mut self, pace: f32) {
+        self.pace.set(pace);
+    }
+
+    /// The world's frame the next [`Self::render`] starts with.
     pub fn now(&self) -> u64 {
         self.now
     }
@@ -200,46 +276,58 @@ impl Mixer {
     /// Whether anything is left to hear.
     pub fn is_silent(&self) -> bool {
         self.playing.is_empty()
+            && self.coming.is_empty()
             && self.places.iter().all(|p| p.asleep)
             && self.beyond.iter().all(|b| b.place.asleep)
     }
 
-    /// Takes a voice; when there are too many, instead of the faintest.
-    pub fn play(&mut self, mut voice: Voice) {
-        let fit = |gains: &mut [f32; 3]| *gains = self.crossover.fit(*gains);
-        match &mut voice.into {
-            Destination::Ears(ears) => ears.iter_mut().for_each(|(_, gains)| fit(gains)),
-            Destination::Place(gains) => fit(gains),
-            Destination::Beyond { gains, ears, .. } => {
-                fit(gains);
-                ears.iter_mut().for_each(fit);
-            }
+    /// Takes a voice, or drops it when too many are on their way.
+    pub fn play(&mut self, voice: impl Into<Playing>) {
+        let coming = Coming(voice.into());
+        if self.coming.len() < MOST_COMING {
+            self.coming.push(coming);
+        } else {
+            self.discard(Spent::Wave(coming.0.voice.wave));
         }
-        let mut faintest = Playing {
-            loud: voice.into.loud(),
-            voice,
-            bands: [Bands::default(); 2],
-        };
-        if self.playing.len() < MOST_VOICES {
-            self.playing.push(faintest);
-            return;
-        }
-        let least = (self.playing.iter_mut()).min_by(|a, b| a.loud.total_cmp(&b.loud));
-        if let Some(least) = least
-            && least.loud < faintest.loud
+    }
+
+    /// Takes up what arrives before `end`; when that is too much, instead of
+    /// the faintest.
+    fn take_up(&mut self, end: u64) {
+        let strongest = self.playing.iter().map(|p| p.loud).fold(0.0, f32::max);
+        while let Some(first) = self.coming.peek()
+            && first.0.voice.at < end as f64
         {
-            std::mem::swap(least, &mut faintest);
+            let Some(Coming(mut faintest)) = self.coming.pop() else {
+                break;
+            };
+            if faintest.loud >= DROWNED * strongest {
+                if self.playing.len() < MOST_VOICES {
+                    self.playing.push(faintest);
+                    continue;
+                }
+                let least = (self.playing.iter_mut()).min_by(|a, b| a.loud.total_cmp(&b.loud));
+                if let Some(least) = least
+                    && least.loud < faintest.loud
+                {
+                    std::mem::swap(least, &mut faintest);
+                }
+            }
+            self.discard(Spent::Wave(faintest.voice.wave));
         }
-        self.discard(Spent::Wave(faintest.voice.wave));
     }
 
     /// Drops all that is on its way and lets nothing ring on.
     pub fn hush(&mut self) {
+        while let Some(Coming(playing)) = self.coming.pop() {
+            self.discard(Spent::Wave(playing.voice.wave));
+        }
         while let Some(playing) = self.playing.pop() {
             self.discard(Spent::Wave(playing.voice.wave));
         }
         self.places.iter_mut().for_each(Place::hush);
         self.beyond.iter_mut().for_each(|b| b.place.hush());
+        self.pace.forget();
         if let Some(ears) = &mut self.ears {
             ears.forget();
         }
@@ -271,16 +359,38 @@ impl Mixer {
         }
     }
 
-    pub fn render(&mut self, out: &mut [[f32; 2]]) {
-        for block in out.chunks_mut(BLOCK) {
+    pub fn render(&mut self, mut out: &mut [[f32; 2]]) {
+        let mut world = std::mem::take(&mut self.world);
+        while !out.is_empty() {
+            let (count, new) = if self.pace.stands_still() {
+                out.fill([0.0; 2]);
+                (out.len(), 0)
+            } else {
+                self.pace.plan(out.len())
+            };
+            let (block, rest) = std::mem::take(&mut out).split_at_mut(count);
+            if !self.pace.stands_still() {
+                self.make(&mut world[..new]);
+                self.pace.play(&world[..new], block);
+            }
+            if let Some(ears) = &mut self.ears {
+                ears.set_pace(self.pace.now());
+                ears.hear(block);
+            }
+            out = rest;
+        }
+        self.world = world;
+    }
+
+    /// The next frames of the world, as many as `block` holds.
+    fn make(&mut self, block: &mut [[f32; 2]]) {
+        if !block.is_empty() {
             block.fill([0.0; 2]);
             self.send[..block.len()].fill(0.0);
+            self.take_up(self.now + block.len() as u64);
             for playing in &mut self.playing {
                 let mut send: &mut [f32] = &mut self.send;
                 if let Destination::Beyond { place, ears, .. } = playing.voice.into {
-                    if playing.voice.at >= (self.now + block.len() as u64) as f64 {
-                        continue;
-                    }
                     let Some(beyond) = self.beyond.iter_mut().find(|b| b.number == place) else {
                         continue;
                     };
@@ -306,9 +416,6 @@ impl Mixer {
             }
             for beyond in &mut self.beyond {
                 beyond.add(&self.crossover, block);
-            }
-            if let Some(ears) = &mut self.ears {
-                ears.hear(block);
             }
             self.now = end;
         }
@@ -393,7 +500,9 @@ pub struct Place {
     /// reverberant energy the room gives it.
     gains: [f32; 3],
     sent: Bands,
-    energy: f32,
+    /// Frames since anything was louder than nothing, and of the longest line.
+    quiet_for: usize,
+    longest: usize,
     asleep: bool,
 }
 
@@ -505,7 +614,8 @@ impl Place {
             crossover,
             lines: lines.into(),
             sent: Bands::default(),
-            energy: 0.0,
+            quiet_for: 0,
+            longest: lengths.into_iter().fold(0, usize::max),
             asleep: true,
         }
     }
@@ -516,14 +626,15 @@ impl Place {
             line.bands = Bands::default();
         }
         self.sent = Bands::default();
-        self.energy = 0.0;
+        self.quiet_for = 0;
         self.asleep = true;
     }
 
     fn add(&mut self, send: Option<&[f32]>, block: &mut [[f32; 2]]) {
-        const QUIET: f32 = 1e-9;
+        const QUIET: f32 = 3e-5;
         if send.is_some_and(|s| s.iter().any(|x| *x != 0.0)) {
             self.asleep = false;
+            self.quiet_for = 0;
         }
         if self.asleep {
             return;
@@ -552,8 +663,14 @@ impl Place {
             }
             loudest = loudest.max(input.abs());
         }
-        self.energy = loudest.max(self.energy * 0.9);
-        if self.energy < QUIET.sqrt() && send.is_none_or(|s| s.iter().all(|x| *x == 0.0)) {
+        // For as long as the longest line is, nothing may come out of a place
+        // that rings on.
+        self.quiet_for = if loudest > QUIET {
+            0
+        } else {
+            self.quiet_for + block.len()
+        };
+        if self.quiet_for > self.longest {
             self.asleep = true;
         }
     }
@@ -618,7 +735,7 @@ mod tests {
                 .unwrap()
         };
         assert!(
-            peak(0).abs_diff(301 + crate::ears::DELAY) <= 1,
+            peak(0).abs_diff(301 + crate::ears::DELAY + crate::pace::DELAY) <= 1,
             "{}",
             peak(0)
         );
@@ -765,6 +882,67 @@ mod tests {
         assert!(mixer.is_silent());
         mixer.render(&mut out);
         assert!(out.iter().flatten().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn in_slow_motion_a_voice_is_on_its_way_for_longer() {
+        let mut mixer = Mixer::microphone();
+        mixer.set_pace(0.25);
+        let mut out = vec![[0.0f32; 2]; 48_000];
+        mixer.render(&mut out[..9_600]);
+        let at = mixer.now() + 2_400;
+        mixer.play(Voice {
+            wave: click(),
+            at: at as f64,
+            into: Destination::Ears([(0.0, [1.0; 3]); 2]),
+        });
+        mixer.render(&mut out[9_600..]);
+        let peak = (0..out.len())
+            .max_by(|a, b| out[*a][0].total_cmp(&out[*b][0]))
+            .unwrap();
+        // 50 ms of the world are 200 for the listener.
+        assert!(
+            peak.abs_diff(9_600 + 9_600 + 4 * crate::pace::DELAY) < 12,
+            "{peak}"
+        );
+    }
+
+    /// Held down for no longer than a blast is at full pace, the gain would
+    /// come up within a slowed one.
+    #[test]
+    fn a_slowed_blast_keeps_its_shape() {
+        let blast: Arc<[f32]> = (0..600)
+            .map(|i| {
+                let t = i as f32 / 60.0;
+                4_000.0 * (1.0 - t) * (-t).exp()
+            })
+            .collect();
+        for pace in [1.0f32, 0.5, 0.2] {
+            let render = |mut mixer: Mixer| {
+                mixer.set_pace(pace);
+                let mut out = vec![[0.0f32; 2]; 24_000];
+                mixer.render(&mut out[..4_800]);
+                mixer.play(Voice {
+                    wave: blast.clone(),
+                    at: (mixer.now() + 480) as f64,
+                    into: Destination::Ears([(0.0, [1.0; 3]); 2]),
+                });
+                mixer.render(&mut out[4_800..]);
+                out.into_iter().map(|x| x[0]).collect::<Vec<f32>>()
+            };
+            let (played, wave) = (render(Mixer::new()), render(Mixer::microphone()));
+            let start = 4_800 + (470.0 / pace) as usize;
+            let long = (200.0 / pace) as usize;
+            let wave = &wave[start..start + long];
+            let played = &played[start + crate::ears::DELAY..][..long];
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+            let gain = dot(played, wave) / dot(wave, wave);
+            let bent: f32 = (played.iter().zip(wave))
+                .map(|(p, w)| (p - gain * w).powi(2))
+                .sum();
+            let bent = 10.0 * (bent / dot(played, played)).log10();
+            assert!(bent < -18.0, "{pace}: {bent} dB");
+        }
     }
 
     #[test]

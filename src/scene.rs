@@ -168,6 +168,8 @@ pub struct Listener {
     pub position: Vec3,
     pub right: Vec3,
     pub ahead: Vec3,
+    /// How fast the world runs for them, 1 or less.
+    pub pace: f32,
 }
 
 /// The listener's surroundings with what is worked out from them once.
@@ -750,8 +752,12 @@ fn unsteady(gains: [f32; 3], distance: f32, rng: &mut Rng) -> [f32; 3] {
 
 /// Two ears on a rigid ball: Woodworth's lateness and Brown and Duda's
 /// shadow.
+///
+/// Slow motion slows the sound, not the head: it takes the wave as low as it
+/// is heard, and is as long as ever in passing it on.
 pub struct Head {
     right: Vec3,
+    pace: f32,
 }
 
 impl Head {
@@ -760,6 +766,7 @@ impl Head {
     pub fn new(listener: &Listener) -> Self {
         Self {
             right: listener.right,
+            pace: listener.pace,
         }
     }
 
@@ -768,7 +775,7 @@ impl Head {
         Destination::Ears([-1.0f32, 1.0].map(|ear| {
             let towards = ear * side;
             let angle = towards.acos();
-            let late = Self::RADIUS / air::SOUND_SPEED as f32
+            let late = self.pace * Self::RADIUS / air::SOUND_SPEED as f32
                 * if towards > 0.0 {
                     1.0 - towards
                 } else {
@@ -777,7 +784,7 @@ impl Head {
             let treble = 1.05 + 0.95 * (angle * 180.0 / 150.0).cos();
             let corner = 2.0 * air::SOUND_SPEED as f32 / Self::RADIUS / std::f32::consts::TAU;
             let shaded = std::array::from_fn(|b| {
-                let x = air::BANDS_HZ[b] as f32 / corner;
+                let x = self.pace * air::BANDS_HZ[b] as f32 / corner;
                 gains[b] * ((1.0 + (treble * x).powi(2)) / (1.0 + x * x)).sqrt()
             });
             (late, shaded)
@@ -811,6 +818,7 @@ mod tests {
             position: [0.0; 3],
             right: [1.0, 0.0, 0.0],
             ahead: [0.0, 1.0, 0.0],
+            pace: 1.0,
         }
     }
 
@@ -1182,6 +1190,30 @@ mod tests {
             "{left:?} {right:?}"
         );
         assert!(right.1[2] > 3.0 * left.1[2]);
+    }
+
+    /// In real time, that is: a world at a quarter of the pace is a quarter as
+    /// late for as long.
+    #[test]
+    fn slow_motion_does_not_make_the_head_bigger() {
+        let ears = |pace| {
+            let listener = Listener { pace, ..listener() };
+            let Destination::Ears(ears) = Head::new(&listener).ears([1.0, 0.0, 0.0], [1.0; 3])
+            else {
+                panic!()
+            };
+            ears
+        };
+        let ([left, right], [slow_left, slow_right]) = (ears(1.0), ears(0.25));
+        let apart = (left.0 - right.0) / (slow_left.0 - slow_right.0);
+        assert!((apart - 4.0).abs() < 1e-3, "{apart}");
+        let shade = |b: usize| slow_left.1[b] / left.1[b];
+        assert!(
+            shade(2) > 1.5 && shade(0) < 1.2,
+            "{} {}",
+            shade(2),
+            shade(0)
+        );
     }
 
     #[test]

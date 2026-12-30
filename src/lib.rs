@@ -13,6 +13,7 @@ mod ears;
 pub mod gas;
 pub mod interior;
 pub mod mixer;
+mod pace;
 pub mod rng;
 pub mod room;
 pub mod scene;

@@ -1169,6 +1169,7 @@ fn listener() -> Listener {
         position: [0.0; 3],
         right: [1.0, 0.0, 0.0],
         ahead: AIM,
+        pace: 1.0,
     }
 }
 

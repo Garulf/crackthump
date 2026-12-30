@@ -37,6 +37,7 @@ fn a_firefight() {
         position: [0.0; 3],
         right: [1.0, 0.0, 0.0],
         ahead: [0.0, 1.0, 0.0],
+        pace: 1.0,
     };
     let walls = [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some);
     let theirs = Site::new(boxed([0.0; 3], walls, Material::Plaster, Material::Wood));

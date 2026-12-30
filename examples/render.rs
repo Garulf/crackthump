@@ -202,6 +202,7 @@ fn render(take: &Take) -> Vec<[f32; 2]> {
         position: [0.0; 3],
         right: [1.0, 0.0, 0.0],
         ahead: [0.0, 1.0, 0.0],
+        pace: 1.0,
     };
     let mut mixer = Mixer::new();
     mixer.enter(Place::new(&site.room));

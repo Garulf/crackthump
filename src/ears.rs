@@ -13,9 +13,10 @@ const RATE: f32 = OUTPUT_RATE as f32;
 /// How long the gain takes to come down, frames.
 const RAMP: usize = 96;
 /// How long it stays down after a peak, frames: about the length of a rifle's
-/// blast.
+/// blast, at the slowest pace [`SLOWEST`] times as long.
 const HOLD: usize = 96;
-const WINDOW: usize = RAMP + 1 + HOLD;
+const SLOWEST: usize = 10;
+const LONGEST: usize = RAMP + 1 + HOLD * SLOWEST;
 /// Peaks between two frames are found from this many round them.
 const TAPS: usize = 12;
 const BETWEEN: usize = 3;
@@ -24,6 +25,8 @@ pub const DELAY: usize = RAMP - 1 + TAPS / 2;
 
 pub struct Ears {
     volume: f32,
+    /// Of the world that is heard.
+    pace: f32,
     ceiling: f32,
     /// Mean square over the ear's integration time, Pa^2.
     energy: f32,
@@ -54,6 +57,7 @@ impl Ears {
         let quiet = Self::LINEAR_BELOW_DB;
         Self {
             volume: 1.0,
+            pace: 1.0,
             ceiling: Self::CEILING,
             energy: 0.0,
             level: quiet,
@@ -79,6 +83,14 @@ impl Ears {
         self.ceiling = Self::CEILING * volume.min(1.0);
     }
 
+    /// In slow motion a blast is longer, and so is all that follows its level:
+    /// it comes out as loud as ever, and a gain that moved within the wave
+    /// would bend it.
+    pub fn set_pace(&mut self, pace: f32) {
+        self.pace = pace;
+        self.allowed.window = RAMP + 1 + (HOLD as f32 / pace).min((HOLD * SLOWEST) as f32) as usize;
+    }
+
     /// Output per pascal when adapted to `db`.
     fn sense(db: f32) -> f32 {
         let db = db.max(Self::LINEAR_BELOW_DB);
@@ -88,9 +100,9 @@ impl Ears {
 
     pub fn hear(&mut self, block: &mut [[f32; 2]]) {
         const EVERY: usize = 8;
-        let forget = 1.0 / (Self::INTEGRATION * RATE);
-        let release = (1.0 / (Self::RELEASE * RATE)).exp();
-        let recover = Self::RECOVERY_DB_PER_S * EVERY as f32 / RATE;
+        let forget = self.pace / (Self::INTEGRATION * RATE);
+        let release = (self.pace / (Self::RELEASE * RATE)).exp();
+        let recover = self.pace * Self::RECOVERY_DB_PER_S * EVERY as f32 / RATE;
         for (i, frame) in block.iter_mut().enumerate() {
             self.energy +=
                 forget * (0.5 * (frame[0] * frame[0] + frame[1] * frame[1]) - self.energy);
@@ -172,10 +184,11 @@ fn interpolator(part: f64) -> [f32; TAPS] {
     weights.map(|w| (w / sum) as f32)
 }
 
-/// The lowest of the last [`WINDOW`] values: those that no later one is
+/// The lowest of the last `window` values, [`LONGEST`] at most: those that no later one is
 /// below, in a ring, each with when it came.
 struct Lowest {
-    kept: [(u32, f32); WINDOW],
+    window: usize,
+    kept: [(u32, f32); LONGEST],
     first: usize,
     count: usize,
     now: u32,
@@ -184,7 +197,8 @@ struct Lowest {
 impl Lowest {
     fn new() -> Self {
         Self {
-            kept: [(0, 0.0); WINDOW],
+            window: RAMP + 1 + HOLD,
+            kept: [(0, 0.0); LONGEST],
             first: 0,
             count: 0,
             now: 0,
@@ -193,14 +207,15 @@ impl Lowest {
 
     fn with(&mut self, value: f32) -> f32 {
         self.now = self.now.wrapping_add(1);
-        while self.count > 0 && self.kept[(self.first + self.count - 1) % WINDOW].1 >= value {
+        while self.count > 0 && self.kept[(self.first + self.count - 1) % LONGEST].1 >= value {
             self.count -= 1;
         }
-        if self.count > 0 && self.now.wrapping_sub(self.kept[self.first].0) >= WINDOW as u32 {
-            self.first = (self.first + 1) % WINDOW;
+        while self.count > 0 && self.now.wrapping_sub(self.kept[self.first].0) >= self.window as u32
+        {
+            self.first = (self.first + 1) % LONGEST;
             self.count -= 1;
         }
-        self.kept[(self.first + self.count) % WINDOW] = (self.now, value);
+        self.kept[(self.first + self.count) % LONGEST] = (self.now, value);
         self.count += 1;
         self.kept[self.first].1
     }
@@ -336,7 +351,7 @@ mod tests {
         let values: Vec<f32> = (0..2000).map(|i| (i * 7919 % 1009) as f32).collect();
         let mut lowest = Lowest::new();
         for (i, value) in values.iter().enumerate() {
-            let window = &values[(i + 1).saturating_sub(WINDOW)..=i];
+            let window = &values[(i + 1).saturating_sub(RAMP + 1 + HOLD)..=i];
             assert_eq!(
                 lowest.with(*value),
                 window.iter().copied().fold(f32::MAX, f32::min)
