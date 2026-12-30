@@ -204,8 +204,8 @@ pub fn traced_bullet(
 }
 
 /// Notes what a ray brings a listener at the origin with ears `ear` metres round,
-/// from the door on when it comes in by one, until it is lost. It sets out as late
-/// as if it had `gone` so far, m.
+/// from the door on when it comes in by one, until it is lost. It sets out `late`,
+/// in metres of sound.
 ///
 /// Few rays that a far wall scatters would find the ears by themselves: from
 /// there the share that goes to them is counted instead.
@@ -216,7 +216,7 @@ fn follow(
     mut at: Vec3,
     mut way: Vec3,
     mut energy: [f32; 3],
-    mut gone: f32,
+    late: f32,
     ear: f32,
     heard: &mut [[f64; 3]],
     rng: &mut Rng,
@@ -226,13 +226,16 @@ fn follow(
     let volume = 4.0 / 3.0 * std::f32::consts::PI * ear.powi(3);
     let air_loss = air::BANDS_HZ.map(|f| air::absorption_db_per_m(f) as f32 / 4.343);
     let mut is_counted = false;
-    while let Some((distance, wall)) = next_wall(&hall.walls, at, way) {
+    let mut gone = 0.0f32;
+    loop {
+        let next = next_wall(&hall.walls, at, way);
+        let distance = next.map_or(f32::INFINITY, |(distance, _)| distance);
         let nearest = -dot(at, way);
         let past = length(along(at, way, nearest));
         if !is_counted && past < ear && nearest > -ear && nearest < distance + ear {
             let half = (ear * ear - past * past).sqrt();
             let chord = (nearest + half).min(distance) - (nearest - half).max(0.0);
-            let bin = (f64::from((gone + nearest.max(0.0)) / sound) / BIN) as usize;
+            let bin = (f64::from((late + gone + nearest.max(0.0)) / sound) / BIN) as usize;
             if let (Some(bin), true) = (heard.get_mut(bin), chord > 0.0) {
                 for (b, sum) in bin.iter_mut().enumerate() {
                     let air = (-air_loss[b] * (gone + nearest)).exp();
@@ -240,8 +243,11 @@ fn follow(
                 }
             }
         }
+        let Some((_, wall)) = next else {
+            return;
+        };
         gone += distance;
-        if f64::from(gone / sound) > BIN * BINS as f64 {
+        if f64::from((late + gone) / sound) > BIN * BINS as f64 {
             return;
         }
         let point = along(at, way, distance);
@@ -259,7 +265,7 @@ fn follow(
             let far = length(at).max(ear);
             let share = dot(normal, unit(at.map(|x| -x))).max(0.0) / std::f32::consts::PI;
             let whole = gone + far;
-            if let Some(bin) = heard.get_mut((f64::from(whole / sound) / BIN) as usize) {
+            if let Some(bin) = heard.get_mut((f64::from((late + whole) / sound) / BIN) as usize) {
                 for (b, sum) in bin.iter_mut().enumerate() {
                     let air = (-air_loss[b] * whole).exp();
                     *sum += f64::from(energy[b] * air * share / (far * far));
