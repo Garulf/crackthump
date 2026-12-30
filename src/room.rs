@@ -127,14 +127,15 @@ impl Spread {
     /// energy. `lean` tells the pressure it sets out with each way. Nearer the
     /// few rays tell less: how sure it is comes with it, from 0 to 1.
     pub fn at(&self, there: Vec3, after: f32, lean: impl Fn(Vec3) -> f32) -> Option<(f32, f32)> {
-        const NEAREST: f32 = 6.0;
-        const SURE: f32 = 14.0;
+        const NEAREST: f32 = 1.0;
+        const SURE: f32 = 3.0;
+        const WITHIN: f32 = 2.0;
         let far = there[0].hypot(there[1]);
         if far < NEAREST {
             return None;
         }
         let sure = ((far - NEAREST) / (SURE - NEAREST)).min(1.0);
-        let part = |knot: usize| self.part(knot, there, 0.25 * far, &lean);
+        let part = |knot: usize| self.part(knot, there, (0.25 * far).max(WITHIN), &lean);
         let next = KNOTS.partition_point(|t| *t < after);
         if next == 0 || next == KNOTS.len() {
             return Some((part(next.min(KNOTS.len() - 1)), sure));
@@ -199,12 +200,17 @@ impl Spread {
     fn part(&self, knot: usize, there: Vec3, within: f32, lean: impl Fn(Vec3) -> f32) -> f32 {
         /// So much gets everywhere, whatever the rays did not see.
         const LEAST: f32 = 0.02;
-        let near = |bit: &Bit, x: f32, y: f32| (bit.at[0] - x).hypot(bit.at[1] - y) < within;
+        // The nearer the more, so that no ray comes in or goes at once.
+        let near = |bit: &Bit, x: f32, y: f32| {
+            let off = (bit.at[0] - x).powi(2) + (bit.at[1] - y).powi(2);
+            (1.0 - off / (2.0 * within * within)).max(0.0)
+        };
         let (mut here, mut far) = (0.0, 0.0);
         for bit in &self.0[knot] {
-            here += if near(bit, 0.0, 0.0) { bit.energy } else { 0.0 };
-            if near(bit, there[0], there[1]) {
-                far += bit.energy * lean(bit.way.map(|x| -x)).powi(2);
+            here += near(bit, 0.0, 0.0) * bit.energy;
+            let part = near(bit, there[0], there[1]);
+            if part > 0.0 {
+                far += part * bit.energy * lean(bit.way.map(|x| -x)).powi(2);
             }
         }
         if here > 0.0 {

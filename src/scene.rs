@@ -645,6 +645,7 @@ pub fn compose(
     }
     let Fed {
         gains: fed,
+        with_us,
         since,
         there,
     } = reverberant(shot, listener, direct, site, between);
@@ -668,13 +669,23 @@ pub fn compose(
         WayIn::Through(door) => door.lets_out_again(site),
         _ => None,
     };
-    let spread = |after: f32, as_near: f32| match site.spread.at(off, after, leaning) {
-        _ if !is_in => match leaves_again {
-            Some((when, part)) if after >= when => 1.0 - part,
-            _ => 1.0,
-        },
+    let from_there = |after: f32, as_near: f32| match site.spread.at(off, after, leaning) {
         Some((part, sure)) => as_near + sure * (part - as_near),
         None => as_near,
+    };
+    let spread = |after: f32, as_near: f32| {
+        if is_in {
+            return from_there(after, as_near);
+        }
+        let let_in = match leaves_again {
+            Some((when, part)) if after >= when => 1.0 - part,
+            _ => 1.0,
+        };
+        if with_us > 0.0 {
+            let_in + with_us * (from_there(after, 1.0) - let_in)
+        } else {
+            let_in
+        }
     };
     let blast = |after: f32, set_out: Option<[f32; 6]>| {
         let near = spread(after, set_out.map_or(1.0, |s| set_out_towards(s, leaning)));
@@ -1345,6 +1356,8 @@ fn echoes(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn, from_gu
 /// How a shot sets the listener's own place ringing.
 struct Fed {
     gains: [f32; 3],
+    /// Which part of the energy is of the gun being in the same place.
+    with_us: f32,
     /// The frame from which on it rings by [`Room::early`] and what follows,
     /// and how long after that the shot itself gets to the listener, s.
     since: f64,
@@ -1395,6 +1408,7 @@ fn reverberant(
         Between::Nothing | Between::Edges(_) | Between::Behind { .. } => {
             return Fed {
                 gains: [1.0; 3],
+                with_us: 1.0,
                 since: shot.at,
                 there: whole,
             };
@@ -1441,11 +1455,12 @@ fn reverberant(
     let past = along(at, unit(over), 0.5 * wide);
     let let_in = towards(past) * taken_up(wide * high, outside) / ours;
     let apart = outside * (1.0 - same);
+    let let_in = walls.map(|wall| let_in + wall);
+    let let_in: [f32; 3] = std::array::from_fn(|b| (let_in[b] * air[b] * air[b]).min(1.0));
+    let both = let_in.map(|let_in| let_in + (1.0 - let_in) * same);
     Fed {
-        gains: std::array::from_fn(|b| {
-            let elsewhere = ((let_in + walls[b]) * air[b] * air[b]).min(1.0);
-            (elsewhere + (1.0 - elsewhere) * same).sqrt()
-        }),
+        gains: both.map(f32::sqrt),
+        with_us: 1.0 - let_in[1] / both[1].max(f32::MIN_POSITIVE),
         since: shot.at + frames(apart),
         there: (direct.distance - apart) / air::SOUND_SPEED as f32,
     }
@@ -2462,8 +2477,51 @@ mod tests {
         let away = |site: &Site| part(site, 1.0) / part(site, -1.0);
         let (closed, open) = (away(&hall), away(&tunnel));
         assert!(open < 0.4 && closed > 1.5 * open, "{open} {closed}");
-        let near = field().spread.at([0.0, 3.0, 0.0], 0.1, |_| 1.0);
-        assert!(near.is_none());
+        let beside = field().spread.at([0.0, 0.9, 0.0], 0.1, |_| 1.0);
+        assert!(beside.is_none());
+    }
+
+    /// The player steps out of an alley, the camera is still in it: what they
+    /// fire goes off into the open, whether or not its mouth counts as a door.
+    #[test]
+    fn a_gun_just_out_of_an_alley_hardly_rings_in_it() {
+        const MOUTH: f32 = 2.0;
+        let walls = [Some(2.0), Some(2.0), None, Some(6.0), None, Some(1.6)];
+        let mut around = boxed([0.0; 3], walls, Material::Concrete, Material::Asphalt);
+        for (i, hit) in around.hits.iter_mut().enumerate() {
+            if hit.is_some_and(|h| h.normal[2] == 0.0 && h.point[1] > MOUTH) {
+                let way = acoustics::direction(i);
+                *hit = (way[2] < -0.01).then(|| acoustics::Hit {
+                    distance: 1.6 / -way[2],
+                    point: way.map(|x| x * 1.6 / -way[2]),
+                    normal: [0.0, 0.0, 1.0],
+                    material: Material::Asphalt,
+                });
+            }
+        }
+        let alley = Site::new(around);
+        let round = round(Muzzle::FlashHider);
+        let rings = |ahead: f32, between: &Between| {
+            let shot = shot(&round, [0.0, ahead, 0.0], [0.0, 1.0, 0.0], false);
+            let late = |v: &Voice| match v.into {
+                Destination::Place(gains) => Some(gains[1]),
+                _ => None,
+            };
+            20.0 * (voices(&shot, &alley, between).iter())
+                .find_map(late)
+                .unwrap()
+                .log10()
+        };
+        let mouth = Between::Opening {
+            at: [0.0, MOUTH, 0.0],
+            wide: 4.0,
+            tall: [None; 2],
+            shared: 1.0,
+        };
+        let beside = rings(0.5, &Between::Nothing);
+        let [free, by_the_mouth] = [&Between::Nothing, &mouth].map(|way| rings(4.0, way) - beside);
+        println!("{free} {by_the_mouth}");
+        assert!(free < -4.0 && by_the_mouth < -4.0, "{free} {by_the_mouth}");
     }
 
     /// However far off the gun is: what the lines need to get going is not taken
