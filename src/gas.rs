@@ -46,7 +46,7 @@ const FRAYED: f64 = 0.07;
 /// .223 and a .308 within 3 dB of what was measured there, and what a .22 can
 /// takes out of each octave from 500 Hz to 8 kHz between the figures for slow
 /// and for fast ammunition (Murphy and others, 2018).
-const PAST_BAFFLES: f64 = 0.86;
+const PAST_BAFFLES: f64 = 0.90;
 const OXYGEN_SHARE: f64 = 0.232;
 
 /// A suppressor: a tube of chambers parted by baffles.
@@ -576,10 +576,17 @@ fn carry(
         } else {
             0.0
         };
-        landing = stream
+        let arrived = stream
             .flying
-            .times((speed.max(50.0) * dt / stream.way * hole.free(mesh)).min(1.0));
-        stream.flying.add(landing.times(-1.0));
+            .times((speed.max(50.0) * dt / stream.way).min(1.0));
+        stream.flying.add(arrived.times(-1.0));
+        // What meets the bullet in the hole goes no further.
+        let free = hole.free(mesh);
+        let before = stream.arrives - 1;
+        arrived
+            .times(1.0 - free)
+            .move_into(&mut cells[before], mesh.volume[before], 1.0);
+        landing = arrived.times(free);
         if stream.arrives == mesh.exit {
             landing.move_into(&mut cells[mesh.exit], mesh.volume[mesh.exit], 1.0);
             let per = 1.0 / (mesh.face[mesh.exit] * dt);
