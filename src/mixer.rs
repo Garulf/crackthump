@@ -766,7 +766,9 @@ impl Playing {
         };
         let mut heard = [0.0; BLOCK];
         let heard = &mut heard[..send.len()];
-        if read::<STEP>(&self.voice.wave, self.begin(now), &HALVED, [1.0; 2], heard) {
+        let begin = self.begin(now);
+        // The bands sound on a little after the wave.
+        if read::<STEP>(&self.voice.wave, begin, &HALVED, [1.0; 2], heard) || begin > 0.0 {
             for (send, x) in send.iter_mut().zip(heard) {
                 *send += crossover.weigh(&mut self.bands[0], *x, gains);
             }
@@ -787,7 +789,8 @@ impl Playing {
         let moves = (pace - was).abs() * latest * OUTPUT_RATE as f32 > LEAST;
         let then = if moves { self.ears_at(pace) } else { self.ears };
         let mut heard = [[0.0; FINER * BLOCK]; 2];
-        let mut is_there = false;
+        // The bands sound on a little after the wave.
+        let mut is_there = begin > 0.0;
         for ((late, _), heard) in self.ears.iter().zip(&mut heard) {
             let mut read = |pace: f32, share: [f32; 2]| {
                 let begin = begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
@@ -1838,6 +1841,34 @@ mod tests {
             peak.abs_diff(9_600 + 9_600 + 4 * crate::pace::DELAY) < 12,
             "{peak}"
         );
+    }
+
+    #[test]
+    fn a_wave_ends_the_same_in_output_blocks_of_any_size() {
+        let heard = |block: usize, pace: f32| {
+            let mut wave = vec![0.0f32; 127];
+            wave[126] = 1.0;
+            let mut mixer = Mixer::microphone();
+            mixer.set_pace(pace);
+            let mut out = vec![[0.0f32; 2]; 1_200];
+            mixer.render(&mut vec![[0.0; 2]; 9_600]);
+            mixer.play(Voice {
+                wave: wave.into(),
+                at: mixer.now() as f64 + 10.25,
+                into: Destination::Ears([(0.0, [1.0, 0.1, 0.05]); 2]),
+            });
+            out.chunks_mut(block).for_each(|out| mixer.render(out));
+            out
+        };
+        for pace in [1.0, 0.25] {
+            let whole = heard(480, pace);
+            let top = whole.iter().fold(0.0f32, |top, f| top.max(f[0].abs()));
+            for block in [1, 7, 441] {
+                let off = (heard(block, pace).iter().zip(&whole))
+                    .fold(0.0f32, |off, (a, b)| off.max((a[0] - b[0]).abs()));
+                assert!(off < 0.02 * top, "{block}: {off} of {top}");
+            }
+        }
     }
 
     #[test]
