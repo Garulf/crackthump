@@ -256,6 +256,17 @@ impl Room {
         lateness: [0.05; 3],
     };
 
+    /// The energy that comes back per second `after` a shot, in the middle band.
+    pub fn strength(&self, after: f32) -> f32 {
+        match self.early.get((after / BIN) as usize) {
+            Some(bin) => bin[1] / BIN,
+            None => {
+                let lateness = self.lateness[1];
+                self.ringing[1] / lateness * (-(after - RINGS_AFTER) / lateness).exp()
+            }
+        }
+    }
+
     pub fn of(around: &Surroundings) -> Self {
         Self::and_spread(around, &View::of(around)).0
     }

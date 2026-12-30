@@ -646,6 +646,7 @@ pub fn compose(
     let Fed {
         gains: fed,
         with_us,
+        open,
         since,
         there,
     } = reverberant(shot, listener, direct, site, between);
@@ -687,8 +688,16 @@ pub fn compose(
             let_in
         }
     };
+    let by_theirs = (theirs.filter(|_| open > 0.0 && fed[1] > 0.0)).map(|theirs| {
+        let late = ((since - shot.at) / f64::from(OUTPUT_RATE)) as f32;
+        move |after: f32| {
+            let part = open * (1.0 - with_us) / (16.0 * std::f32::consts::PI);
+            part * rung_by(&theirs.room, &site.room, after, late) / fed[1].powi(2)
+        }
+    });
     let blast = |after: f32, set_out: Option<[f32; 6]>| {
         let near = spread(after, set_out.map_or(1.0, |s| set_out_towards(s, leaning)));
+        let near = near + by_theirs.as_ref().map_or(0.0, |more| more(after));
         (threshold.as_ref()).map_or(near, |door| door.rings(near, after))
     };
     let mut hear = |echo: &Flown, when: f32, gains: [f32; 3], in_lines: bool| {
@@ -1353,11 +1362,33 @@ fn echoes(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn, from_gu
     echoes
 }
 
+/// How a place rings `after` seconds of what `other` rings with, that began
+/// `late` seconds sooner, against how it rings of a shot in it. As if each
+/// square metre between them were 16 pi large: sound that goes all ways alike
+/// sends a quarter of its strength through a hole, and a shot's is spread over
+/// 4 pi m^2 at 1 m.
+fn rung_by(other: &Room, own: &Room, after: f32, late: f32) -> f32 {
+    const STEPS: usize = 32;
+    let now = own.strength(after);
+    if now <= 0.0 {
+        return 0.0;
+    }
+    let step = (after + late) / STEPS as f32;
+    let sum = |i: usize| {
+        let then = (i as f32 + 0.5) * step;
+        other.strength(then) * own.strength(after + late - then)
+    };
+    (0..STEPS).map(sum).sum::<f32>() * step / now
+}
+
 /// How a shot sets the listener's own place ringing.
 struct Fed {
     gains: [f32; 3],
     /// Which part of the energy is of the gun being in the same place.
     with_us: f32,
+    /// How large a hole lets as much of the ringing of the gun's place into the
+    /// listener's as all there is between them, m^2.
+    open: f32,
     /// The frame from which on it rings by [`Room::early`] and what follows,
     /// and how long after that the shot itself gets to the listener, s.
     since: f64,
@@ -1404,11 +1435,12 @@ fn reverberant(
         let way = unit(sub(at, shot.muzzle));
         shot.round.directivity.towards(dot(way, shot.aim)).powi(2)
     };
-    let (at, wide, high, same, walls, ours) = match *between {
+    let (at, wide, high, same, walls, ours, leaks) = match *between {
         Between::Nothing | Between::Edges(_) | Between::Behind { .. } => {
             return Fed {
                 gains: [1.0; 3],
                 with_us: 1.0,
+                open: 0.0,
                 since: shot.at,
                 there: whole,
             };
@@ -1422,7 +1454,7 @@ fn reverberant(
             let high = high(tall);
             let past = length(sub(listener.position, at));
             let ours = leads_in(wide * high, past);
-            (at, wide, high, together(shared), [0.0; 3], ours)
+            (at, wide, high, together(shared), [0.0; 3], ours, 0.0)
         }
         Between::Wall {
             other: _,
@@ -1445,6 +1477,7 @@ fn reverberant(
                 together(shared),
                 through(material, thickness).map(|kept| onto * kept * kept),
                 1.0,
+                area * through(material, thickness)[1].powi(2),
             )
         }
     };
@@ -1456,11 +1489,13 @@ fn reverberant(
     let let_in = towards(past) * taken_up(wide * high, outside) / ours;
     let apart = outside * (1.0 - same);
     let let_in = walls.map(|wall| let_in + wall);
+    let open = wide * high + leaks;
     let let_in: [f32; 3] = std::array::from_fn(|b| (let_in[b] * air[b] * air[b]).min(1.0));
     let both = let_in.map(|let_in| let_in + (1.0 - let_in) * same);
     Fed {
         gains: both.map(f32::sqrt),
         with_us: 1.0 - let_in[1] / both[1].max(f32::MIN_POSITIVE),
+        open,
         since: shot.at + frames(apart),
         there: (direct.distance - apart) / air::SOUND_SPEED as f32,
     }
@@ -2454,6 +2489,66 @@ mod tests {
         ] {
             assert_eq!(way_in.by(point), f32::from(u8::from(free)), "{point:?}");
         }
+    }
+
+    /// All that a room rings with in the end is what came in by the door, as
+    /// often as the room gives back what it gets.
+    #[test]
+    fn a_room_gives_back_all_that_the_next_one_sends_in() {
+        let small = [
+            Some(2.0),
+            Some(2.0),
+            Some(1.5),
+            Some(1.5),
+            Some(1.2),
+            Some(1.6),
+        ];
+        let small = boxed([0.0; 3], small, Material::Brick, Material::Wood);
+        let own = hall().room;
+        for other in [Room::of(&small), own] {
+            const STEP: f32 = 0.004;
+            let all =
+                |room: &Room| (room.early.iter().map(|bin| bin[1]).sum::<f32>()) + room.ringing[1];
+            let late = 0.01;
+            let rings = |i: usize| {
+                let after = (i as f32 + 0.5) * STEP;
+                STEP * rung_by(&other, &own, after, late) * own.strength(after)
+            };
+            let sum: f32 = (0..1500).map(rings).sum();
+            let expected = all(&other) * all(&own);
+            assert!((sum / expected - 1.0).abs() < 0.1, "{sum} {expected}");
+        }
+    }
+
+    /// Behind a door to a hall one's own room rings of that hall, not only of
+    /// what comes straight in.
+    #[test]
+    fn the_next_room_sets_ones_own_ringing() {
+        let round = round(Muzzle::FlashHider);
+        let (own, theirs) = (hall(), hall());
+        let wall = Between::Wall {
+            other: None,
+            around: Some(Way::by([0.0, 3.0, 0.0])),
+            shared: 0.05,
+            thickness: 0.2,
+            material: Material::Concrete,
+        };
+        let rings = |around| {
+            let mut shot = shot(&round, [2.0, 7.0, 0.0], [1.0, 0.0, 0.0], false);
+            shot.around = around;
+            let late = |v: &Voice| match v.into {
+                Destination::Place(gains) => gains[1].powi(2),
+                _ => 0.0,
+            };
+            voices(&shot, &own, &wall).iter().map(late).sum::<f32>()
+        };
+        let number = 7;
+        let with = rings(Some(Beyond {
+            site: &theirs,
+            number,
+        }));
+        let more = 10.0 * (with / rings(None)).log10();
+        assert!((3.0..17.0).contains(&more), "{more}");
     }
 
     /// Down a long tunnel only what a gun sends that way gets to the listener;
