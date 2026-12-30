@@ -15,6 +15,8 @@ const LOWERED: usize = 9;
 /// How much later everything comes out than it went in, frames of the world.
 #[cfg(test)]
 pub const DELAY: usize = TAPS / 2 + 1;
+/// How long it takes to fall silent when the world is held, frames.
+const FADE: usize = OUTPUT_RATE as usize / 100;
 /// Frames made at a time.
 const MOST: usize = 512;
 
@@ -55,8 +57,8 @@ impl Glide {
 pub struct Pace {
     glide: Glide,
     is_held: bool,
-    /// Down to 0 while held.
-    heard: f32,
+    /// How far it is faded in, frames of [`FADE`]: down to 0 while held.
+    heard: usize,
     /// The world's last [`TAPS`] frames and room for new ones.
     kept: Vec<[f32; 2]>,
     /// As many of what is made finer, and how many frames of the world ago
@@ -81,7 +83,7 @@ impl Pace {
                 part: 0.0,
             },
             is_held: false,
-            heard: 1.0,
+            heard: FADE,
             kept: vec![[0.0; 2]; TAPS + block],
             fine: vec![[0.0; 2]; FINER * (TAPS + block)],
             without_fine: TAPS,
@@ -108,7 +110,7 @@ impl Pace {
 
     /// Whether nothing comes until the world moves on.
     pub fn stands_still(&self) -> bool {
-        self.is_held && self.heard == 0.0
+        self.is_held && self.heard == 0
     }
 
     /// As if nothing had been played yet.
@@ -123,7 +125,7 @@ impl Pace {
     pub fn plan(&mut self, left: usize) -> (usize, usize) {
         let block = self.kept.len() - TAPS;
         let count = ((block - 2) as f32 / self.glide.now.max(self.glide.wanted)) as usize;
-        let count = count.min(left).min(MOST);
+        let count = count.min(self.goes_on(left)).min(MOST);
         self.places.clear();
         let first = TAPS / 2 - 1;
         let mut at = first;
@@ -134,19 +136,24 @@ impl Pace {
         (count, at - first)
     }
 
+    /// For how many of the next `count` frames the world goes on.
+    fn goes_on(&self, count: usize) -> usize {
+        if self.is_held {
+            count.min(self.heard)
+        } else {
+            count
+        }
+    }
+
     /// How many of the world's frames the next `count` will take.
     pub fn takes(&self, count: usize) -> usize {
-        if self.stands_still() {
-            return 0;
-        }
         let mut glide = self.glide;
-        (0..count).map(|_| glide.step()).sum()
+        (0..self.goes_on(count)).map(|_| glide.step()).sum()
     }
 
     /// Plays the frames planned last, with the world's `new` ones and
     /// [`FINER`] times as many `fine` ones, or none of those.
     pub fn play(&mut self, new: &[[f32; 2]], fine: &[[f32; 2]], out: &mut [[f32; 2]]) {
-        const FADE: f32 = 1.0 / (0.01 * OUTPUT_RATE as f32);
         self.kept[TAPS..TAPS + new.len()].copy_from_slice(new);
         self.without_fine = if fine.is_empty() {
             self.without_fine.saturating_add(new.len())
@@ -186,10 +193,13 @@ impl Pace {
                 add(1.0 - on, row);
                 add(on, row + 1);
             }
-            if self.is_held || self.heard < 1.0 {
-                let step = if self.is_held { -FADE } else { FADE };
-                self.heard = (self.heard + step).clamp(0.0, 1.0);
-                *out = out.map(|x| x * self.heard);
+            if self.is_held || self.heard < FADE {
+                self.heard = if self.is_held {
+                    self.heard.saturating_sub(1)
+                } else {
+                    self.heard + 1
+                };
+                *out = out.map(|x| x * self.heard as f32 / FADE as f32);
             }
         }
         self.kept.copy_within(new.len()..new.len() + TAPS, 0);

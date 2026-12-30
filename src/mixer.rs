@@ -225,7 +225,7 @@ pub struct Playing {
     bands: [Bands; 2],
     /// The most it can come to, Pa: at an ear, or what a place is sent.
     loud: f32,
-    /// The world's pace when it arrived, once it has.
+    /// The world's pace that the ears are apart by, once it has arrived.
     pace: Option<f32>,
     /// Whether it goes into the finer frames, and is fitted to them.
     is_fine: bool,
@@ -384,7 +384,6 @@ pub struct Mixer {
     /// What comes in while the world runs slowly, [`FINER`] frames for each of
     /// the world's: heard so low, all that its waves hold is within hearing.
     fine: Vec<[f32; 2]>,
-    fine_crossover: Crossover,
     pace: Pace,
     /// Frames since the world stood still.
     still: usize,
@@ -427,7 +426,6 @@ impl Mixer {
             right: None,
             world: vec![[0.0; 2]; BLOCK],
             fine: vec![[0.0; 2]; FINER * BLOCK],
-            fine_crossover: *FINE,
             pace: Pace::new(BLOCK),
             still: 0,
             ears: Some(Ears::new()),
@@ -679,9 +677,15 @@ impl Mixer {
             if has_fine {
                 fine.fill([0.0; 2]);
             }
+            let pace = self.pace.now();
             for playing in &mut self.playing {
-                if playing.is_fine {
-                    playing.add_finely(self.now, &self.fine_crossover, fine);
+                if let Destination::Ears(_) | Destination::Head { .. } = playing.voice.into {
+                    let block = if playing.is_fine {
+                        &mut *fine
+                    } else {
+                        &mut *block
+                    };
+                    playing.add_to_ears(self.now, pace, block);
                     continue;
                 }
                 let mut send: &mut [f32] = &mut self.send;
@@ -694,7 +698,7 @@ impl Mixer {
                     beyond.is_sent = true;
                     send = &mut beyond.send;
                 }
-                playing.add(self.now, &self.crossover, block, send);
+                playing.add_to_send(self.now, &self.crossover, &mut send[..block.len()]);
             }
             let end = self.now + block.len() as u64;
             let mut i = 0;
@@ -722,6 +726,8 @@ impl Mixer {
 }
 
 const BLOCK: usize = 128;
+/// Samples of a wave for each of the world's frames.
+const STEP: usize = PER_FRAME as usize;
 
 impl Playing {
     fn is_over(&self, now: u64) -> bool {
@@ -730,42 +736,66 @@ impl Playing {
             > self.voice.at + LATEST_EAR + self.voice.wave.len() as f64 / f64::from(PER_FRAME)
     }
 
-    fn add(&mut self, now: u64, crossover: &Crossover, block: &mut [[f32; 2]], send: &mut [f32]) {
-        const STEP: usize = PER_FRAME as usize;
-        let begin = (now as f64 - self.voice.at) as f32 * PER_FRAME;
-        let wave = &self.voice.wave[..];
-        let bands = &mut self.bands;
-        match self.voice.into {
-            Destination::Ears(_) | Destination::Head { .. } => {
-                let pace = self.pace.unwrap_or(1.0);
-                for (ear, (late, gains)) in self.ears.into_iter().enumerate() {
-                    let begin = begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
-                    read(wave, begin, STEP, block.len(), &HALVED, |i, x| {
-                        block[i][ear] += crossover.weigh(&mut bands[ear], x, gains);
-                    });
+    /// Where in the wave the frame `now` lies, samples.
+    fn begin(&self, now: u64) -> f32 {
+        (now as f64 - self.voice.at) as f32 * PER_FRAME
+    }
+
+    /// What comes to a place.
+    fn add_to_send(&mut self, now: u64, crossover: &Crossover, send: &mut [f32]) {
+        let (Destination::Place(gains) | Destination::Beyond { gains, .. }) = self.voice.into
+        else {
+            return;
+        };
+        let begin = self.begin(now);
+        let count = send.len();
+        read(&self.voice.wave, begin, STEP, count, &HALVED, |i, x| {
+            send[i] += crossover.weigh(&mut self.bands[0], x, gains)
+        });
+    }
+
+    /// What comes to the ears, in `block` or in [`FINER`] frames for each of the
+    /// world's. The head stays as wide while the world, now at `pace`, slows down.
+    fn add_to_ears(&mut self, now: u64, pace: f32, block: &mut [[f32; 2]]) {
+        const { assert!(FINER == STEP) }
+        /// The ears move by no less, frames.
+        const LEAST: f32 = 0.25;
+        let begin = self.begin(now);
+        let (step, taps) = if self.is_fine {
+            (1, &WHOLE)
+        } else {
+            (STEP, &HALVED)
+        };
+        let crossover = crossover(self.is_fine);
+        let was = self.pace.unwrap_or(pace);
+        let latest = self.ears[0].0.max(self.ears[1].0);
+        let moves = (pace - was).abs() * latest * OUTPUT_RATE as f32 > LEAST;
+        let long = block.len() as f32;
+        for (ear, (late, gains)) in self.ears.into_iter().enumerate() {
+            let begin = |pace: f32| begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
+            let mut heard = [0.0; FINER * BLOCK];
+            let heard = &mut heard[..block.len()];
+            let wave = &self.voice.wave;
+            let is_there = if moves {
+                let old = read(wave, begin(was), step, block.len(), taps, |i, x| {
+                    heard[i] = (1.0 - i as f32 / long) * x
+                });
+                let new = read(wave, begin(pace), step, block.len(), taps, |i, x| {
+                    heard[i] += i as f32 / long * x
+                });
+                old || new
+            } else {
+                read(wave, begin(was), step, block.len(), taps, |i, x| {
+                    heard[i] = x
+                })
+            };
+            if is_there {
+                for (frame, x) in block.iter_mut().zip(heard) {
+                    frame[ear] += crossover.weigh(&mut self.bands[ear], *x, gains);
                 }
             }
-            Destination::Place(gains) | Destination::Beyond { gains, .. } => {
-                read(wave, begin, STEP, block.len(), &HALVED, |i, x| {
-                    send[i] += crossover.weigh(&mut bands[0], x, gains)
-                });
-            }
         }
-    }
-}
-
-impl Playing {
-    /// What comes to the ears, into [`FINER`] frames for each of the world's.
-    fn add_finely(&mut self, now: u64, crossover: &Crossover, fine: &mut [[f32; 2]]) {
-        const { assert!(FINER as f32 == PER_FRAME) }
-        let begin = (now as f64 - self.voice.at) as f32 * PER_FRAME;
-        let pace = self.pace.unwrap_or(1.0);
-        for (ear, (late, gains)) in self.ears.into_iter().enumerate() {
-            let begin = begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
-            read(&self.voice.wave, begin, 1, fine.len(), &WHOLE, |i, x| {
-                fine[i][ear] += crossover.weigh(&mut self.bands[ear], x, gains);
-            });
-        }
+        self.pace = Some(if moves { pace } else { was });
     }
 }
 
@@ -779,7 +809,7 @@ static WHOLE: LazyLock<Near> = LazyLock::new(|| Taps::new(1.0));
 static HALVED: LazyLock<Near> = LazyLock::new(|| Taps::new(0.55));
 
 /// Hands `count` values of `wave` from the sample `begin` on to `each`, every
-/// `step` samples one.
+/// `step` samples one, unless all of them are off the wave.
 fn read(
     wave: &[f32],
     begin: f32,
@@ -787,11 +817,11 @@ fn read(
     count: usize,
     taps: &Near,
     mut each: impl FnMut(usize, f32),
-) {
+) -> bool {
     let whole = begin.floor();
     let first = whole as i64 - Near::BEFORE as i64;
     if first + ((step * count + NEAR) as i64) < 0 || first > wave.len() as i64 {
-        return;
+        return false;
     }
     let taps = taps.at(begin - whole);
     let at = |k: i64| {
@@ -807,6 +837,7 @@ fn read(
         };
         each(i, value);
     }
+    true
 }
 
 const LINES: usize = 16;
@@ -1722,6 +1753,57 @@ mod tests {
         };
         let apart = peak(1) as i64 - peak(0) as i64;
         assert!((apart - 31).abs() <= 10, "{apart} frames");
+    }
+
+    /// Two clicks in one wave, the second after the world has slowed down.
+    #[test]
+    fn the_head_stays_as_wide_while_the_world_slows_down() {
+        for (pace, late) in [(0.25, 0.000_65), (0.7, 0.000_65), (0.155, 0.0)] {
+            let mut mixer = Mixer::microphone();
+            let mut wave = vec![0.0f32; 20_000];
+            wave[100] = 1.0;
+            wave[19_000] = 1.0;
+            mixer.play(Voice {
+                wave: wave.into(),
+                at: 0.0,
+                into: Destination::Ears([(0.0, [1.0; 3]), (late, [1.0; 3])]),
+            });
+            let mut out = vec![[0.0f32; 2]; 96_000];
+            mixer.render(&mut out[..2_400]);
+            mixer.set_pace(pace);
+            mixer.render(&mut out[2_400..]);
+            let peak = |ear: usize| {
+                (2_400..out.len())
+                    .max_by(|a, b| out[*a][ear].total_cmp(&out[*b][ear]))
+                    .unwrap()
+            };
+            let apart = peak(1) as f32 - peak(0) as f32;
+            let due = late * OUTPUT_RATE as f32;
+            assert!(
+                (apart - due).abs() <= 3.0,
+                "{pace}: {apart} frames for {due}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pause_stops_the_world_at_the_same_frame_however_it_is_asked_for() {
+        let stops = |block: usize| {
+            let mut mixer = Mixer::new();
+            mixer.set_pace(0.25);
+            mixer.render(&mut [[0.0; 2]; 132]);
+            mixer.set_pace(0.0);
+            let foreseen = mixer.after(2_048);
+            let mut out = [[0.0; 2]; 2_048];
+            out.chunks_mut(block).for_each(|out| mixer.render(out));
+            assert_eq!(mixer.now(), foreseen, "blocks of {block}");
+            foreseen
+        };
+        assert!(
+            [1, 127, 480]
+                .iter()
+                .all(|block| stops(*block) == stops(2_048))
+        );
     }
 
     /// Fired at the full pace and heard in slow motion, it is shaded as a sound
