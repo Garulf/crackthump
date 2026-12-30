@@ -39,20 +39,91 @@ pub fn aged_for(distance: f64) -> (f64, [f32; 3]) {
 /// What comes back from all round has lost what a blast loses this far out, m:
 /// after that it loses little more.
 const ECHOED: f64 = 16.0;
-/// How long a rough patch of wall smears an echo, s.
-const SMEARS: [f64; 3] = [2e-3, 8e-3, 28e-3];
+/// How long a rough patch of wall smears an echo, s, and the way in the air, m,
+/// that it is kept for, up to the next.
+const SMEARS: [Smear; 5] = [
+    Smear::new(2e-3, 3.0, 4.5),
+    Smear::new(8e-3, 9.0, 18.0),
+    Smear::new(28e-3, 28.0, 43.0),
+    Smear::new(28e-3, 66.0, 100.0),
+    Smear::new(28e-3, 160.0, f32::INFINITY),
+];
 /// Echoes smeared alike, each with a pattern of its own: two of the same would
 /// make a comb.
 const ALIKE: usize = 4;
+
+struct Smear {
+    seconds: f64,
+    metres: f64,
+    up_to: f32,
+}
+
+impl Smear {
+    const fn new(seconds: f64, metres: f64, up_to: f32) -> Self {
+        Self {
+            seconds,
+            metres,
+            up_to,
+        }
+    }
+}
+
+/// A wave that the air has had some metres of, and what gives each band back
+/// what it lost there: the way it really comes takes that again.
+struct Flown {
+    wave: Wave,
+    back: [f32; 3],
+}
+
+impl Flown {
+    fn new(wave: &[f32], metres: f64) -> Self {
+        Self {
+            wave: air::absorb(wave, metres).into(),
+            back: air::transmission(-metres),
+        }
+    }
+
+    fn gains(&self, wanted: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|b| self.back[b] * wanted[b])
+    }
+}
+
+/// How `wave` comes back from all round, and off the walls.
+struct Thrown {
+    /// The echoes of each [`room::BIN`], no two alike: one wave played bin after
+    /// bin would buzz.
+    spread: [Flown; room::BINS],
+    smeared: [[Flown; ALIKE]; SMEARS.len()],
+}
+
+impl Thrown {
+    fn new(wave: &[f32], rng: &mut Rng) -> Self {
+        Self {
+            smeared: SMEARS.map(|like| {
+                std::array::from_fn(|_| Flown::new(&smear(wave, like.seconds, rng), like.metres))
+            }),
+            spread: std::array::from_fn(|i| {
+                Flown::new(&spread(wave, rng), Self::pair(i) * air::SOUND_SPEED)
+            }),
+        }
+    }
+
+    /// When both of a pair of bins come on average, s.
+    fn pair(bin: usize) -> f64 {
+        f64::from(room::BIN) * (bin / 2 * 2 + 1) as f64
+    }
+
+    /// Those of each bin with its pair's: other echoes, as far away.
+    fn other_spread(&self) -> impl Iterator<Item = &Flown> + Clone {
+        (0..self.spread.len()).map(|i| &self.spread[i ^ 1])
+    }
+}
 
 /// One fired round, computed ahead of time and ready to be heard from
 /// anywhere.
 pub struct Round {
     aged: [Wave; AGES],
-    smeared: [[Wave; ALIKE]; SMEARS.len()],
-    /// The echoes of each [`room::BIN`], no two alike: one wave played bin after
-    /// bin would buzz.
-    spread: [Wave; room::BINS],
+    thrown: Thrown,
     action: Option<Wave>,
     directivity: Directivity,
     velocity: f64,
@@ -61,8 +132,7 @@ pub struct Round {
 
 /// What comes back of the shock that a metre of the bullet's flight leaves.
 struct Trail {
-    spread: [Wave; room::BINS],
-    smeared: [[Wave; ALIKE]; SMEARS.len()],
+    thrown: Thrown,
     /// That of each of these waves, Pa^2 s.
     energy: f32,
     /// What its energy counts for against that of a blast at a metre.
@@ -73,7 +143,7 @@ impl Round {
     pub fn bake(gun: &Gun, muzzle: Muzzle, tuned: Burn, fouled: bool, rng: &mut Rng) -> Self {
         let fired = blast::fire(gun, muzzle, tuned, fouled, rng);
         let echoed = blast::travel(&fired.wave, 1.0, ECHOED);
-        let smeared = SMEARS.map(|s| std::array::from_fn(|_| smear(&echoed, s, rng).into()));
+        let thrown = Thrown::new(&echoed, rng);
         let shock = shockwave::left_behind(gun.cartridge, fired.velocity);
         let trail = shock.map(|(wave, counts)| {
             // As late in its wave as the blast is.
@@ -81,8 +151,7 @@ impl Round {
             let lead = echoed.iter().take_while(|p| p.abs() < 0.02 * peak);
             let wave: Vec<f32> = lead.map(|_| 0.0).chain(wave).collect();
             Trail {
-                spread: std::array::from_fn(|_| spread(&wave, rng).into()),
-                smeared: SMEARS.map(|s| std::array::from_fn(|_| smear(&wave, s, rng).into())),
+                thrown: Thrown::new(&wave, rng),
                 energy: wave.iter().map(|p| p * p).sum::<f32>() / RATE as f32,
                 counts: counts as f32,
             }
@@ -92,8 +161,7 @@ impl Round {
             aged: std::array::from_fn(|i| {
                 air::absorb(&blast::travel(&fired.wave, 1.0, age(i)), age(i)).into()
             }),
-            smeared,
-            spread: std::array::from_fn(|_| spread(&echoed, rng).into()),
+            thrown,
             action: action::cycle(gun, fired.recoil, rng).map(Into::into),
             directivity: fired.directivity,
             velocity: fired.velocity,
@@ -188,9 +256,9 @@ impl Flight {
 fn ring_early<'a>(
     site: &Site,
     there: f32,
-    waves: impl Iterator<Item = &'a Wave> + Clone,
+    waves: impl Iterator<Item = &'a Flown> + Clone,
     strength: impl Fn(f32, Option<[f32; 6]>) -> f32,
-    hear: &mut dyn FnMut(&Wave, f32, [f32; 3], bool),
+    hear: &mut dyn FnMut(&Flown, f32, [f32; 3], bool),
 ) -> Tail {
     let early = site.room.early.iter().zip(site.room.set_out);
     for (i, ((bin, set_out), wave)) in early.zip(waves.clone()).enumerate() {
@@ -212,15 +280,15 @@ fn ring_of_blast<'a>(
     round: &'a Round,
     site: &Site,
     there: f32,
-    waves: impl Iterator<Item = &'a Wave> + Clone,
+    waves: impl Iterator<Item = &'a Flown> + Clone,
     strength: impl Fn(f32, Option<[f32; 6]>) -> f32,
-    hear: &mut dyn FnMut(&Wave, f32, [f32; 3], bool),
+    hear: &mut dyn FnMut(&Flown, f32, [f32; 3], bool),
 ) {
     let tail = ring_early(site, there, waves, &strength, hear);
     let half_over = tail.rings() + std::f32::consts::LN_2 * site.room.lateness[1];
     let lean = strength(half_over, None).sqrt();
     // What reverberates has been scattered already.
-    let late = &round.smeared[site.scattered()][0];
+    let late = &round.thrown.smeared[site.scattered()][0];
     hear(late, tail.sent, tail.left.map(|left| lean * left), true);
 }
 
@@ -232,12 +300,12 @@ fn ring_of_bullet<'a>(
     flight: &Flight,
     site: &Site,
     there: f32,
-    waves: impl Iterator<Item = &'a Wave> + Clone,
-    hear: &mut dyn FnMut(&Wave, f32, [f32; 3], bool),
+    waves: impl Iterator<Item = &'a Flown> + Clone,
+    hear: &mut dyn FnMut(&Flown, f32, [f32; 3], bool),
 ) {
     let strength = |after: f32, set_out| trail.counts * flight.rings(after, set_out);
     let tail = ring_early(site, there, waves, strength, hear);
-    let late = &trail.smeared[site.scattered()][0];
+    let late = &trail.thrown.smeared[site.scattered()][0];
     let mut before = strength(tail.rings(), None);
     hear(
         late,
@@ -247,7 +315,7 @@ fn ring_of_bullet<'a>(
     );
     let mut since = tail.rings();
     // Off other walls each time: the same wave again would be heard as one.
-    for (knot, wave) in room::KNOTS.into_iter().zip(&trail.spread) {
+    for (knot, wave) in room::KNOTS.into_iter().zip(&trail.thrown.spread) {
         let by_then = strength(knot, None);
         if knot > since && by_then > before {
             let when = 0.5 * (since + knot);
@@ -262,16 +330,15 @@ fn ring_of_bullet<'a>(
 
 const COPIES_PER_MS: f64 = 12.0;
 
-fn nearest_smear(seconds: f32) -> usize {
-    SMEARS
-        .iter()
-        .position(|s| f64::from(seconds) < 2.0 * s)
-        .unwrap_or(SMEARS.len() - 1)
+/// Which of [`SMEARS`] an echo that comes `metres` far is like.
+fn nearest_smear(metres: f32) -> usize {
+    let like = SMEARS.iter().position(|s| metres < s.up_to);
+    like.unwrap_or(SMEARS.len() - 1)
 }
 
 /// How late what is smeared like [`SMEARS`]`[index]` comes on average, frames.
 fn smeared_late(index: usize) -> f64 {
-    0.5 * SMEARS[index] * f64::from(OUTPUT_RATE)
+    0.5 * SMEARS[index].seconds * f64::from(OUTPUT_RATE)
 }
 
 /// The echo of `wave` off something rough: many small copies over `seconds`,
@@ -389,7 +456,7 @@ impl Site {
 
     /// Which of [`SMEARS`] what reverberates has been through.
     fn scattered(&self) -> usize {
-        nearest_smear(2.0 * self.room.mean_path / air::SOUND_SPEED as f32)
+        nearest_smear(6.0 * self.room.mean_path)
     }
 }
 
@@ -485,11 +552,11 @@ pub fn compose(
             );
         }
         for (path, smear, begins) in echoes(shot, listener, site, way_in, from_gun).gathered() {
-            let wave = round.smeared[smear][like_it[smear] % ALIKE].clone();
+            let echo = &round.thrown.smeared[smear][like_it[smear] % ALIKE];
             like_it[smear] += 1;
-            let gains = unsteady(path.gains, path.distance, rng);
+            let gains = unsteady(echo.gains(path.gains), path.distance, rng);
             play(Voice {
-                wave,
+                wave: echo.wave.clone(),
                 at: shot.at + begins,
                 into: head.ears(path.from, gains),
             });
@@ -513,13 +580,14 @@ pub fn compose(
     let blast = |after: f32, set_out: Option<[f32; 6]>| {
         spread(after, set_out.map_or(1.0, |s| set_out_towards(s, leaning)))
     };
-    let mut hear = |wave: &Wave, when: f32, gains: [f32; 3], in_lines: bool| {
-        let gains: [f32; 3] = std::array::from_fn(|b| fed[b] * gains[b]);
+    let mut hear = |echo: &Flown, when: f32, gains: [f32; 3], in_lines: bool| {
+        let gains = std::array::from_fn(|b| fed[b] * gains[b]);
         if is_faint(gains) {
             return;
         }
+        let gains = echo.gains(gains);
         play(Voice {
-            wave: wave.clone(),
+            wave: echo.wave.clone(),
             at: since + f64::from(when * OUTPUT_RATE as f32),
             into: if in_lines {
                 Destination::Place(gains)
@@ -528,10 +596,24 @@ pub fn compose(
             },
         });
     };
-    ring_of_blast(round, site, there, round.spread.iter(), blast, &mut hear);
+    ring_of_blast(
+        round,
+        site,
+        there,
+        round.thrown.spread.iter(),
+        blast,
+        &mut hear,
+    );
     if let Some(trail) = round.trail.as_ref().filter(|_| is_in) {
         let flight = Flight::of(shot, site, listener.position);
-        ring_of_bullet(trail, &flight, site, there, trail.spread.iter(), &mut hear);
+        ring_of_bullet(
+            trail,
+            &flight,
+            site,
+            there,
+            trail.thrown.spread.iter(),
+            &mut hear,
+        );
     }
 
     if let Some(theirs) = shot.around {
@@ -855,8 +937,7 @@ impl Echoes {
                 lean: 1.0,
                 gains: g.energy.map(f32::sqrt),
             };
-            let long = 0.3 * distance / air::SOUND_SPEED as f32;
-            let smear = nearest_smear(long);
+            let smear = nearest_smear(distance);
             let begins = frames(distance) - smeared_late(smear);
             (path, smear, begins.max(frames(g.first)))
         })
@@ -1093,13 +1174,14 @@ fn ringing_out(
         from: Bearing::new(mouth.from, head.right),
         wide: (mouth.wide / 2.0).atan2(mouth.outside).sin(),
     };
-    let mut hear = |wave: &Wave, when: f32, inside: [f32; 3], in_lines: bool| {
-        let gains: [f32; 3] = std::array::from_fn(|b| mouth.gains[b] * inside[b]);
+    let mut hear = |echo: &Flown, when: f32, inside: [f32; 3], in_lines: bool| {
+        let gains = std::array::from_fn(|b| mouth.gains[b] * inside[b]);
         if is_faint(gains) {
             return;
         }
+        let gains = echo.gains(gains);
         play(Voice {
-            wave: wave.clone(),
+            wave: echo.wave.clone(),
             at: since + f64::from(when * OUTPUT_RATE as f32),
             into: if in_lines {
                 Destination::Beyond {
@@ -1113,8 +1195,8 @@ fn ringing_out(
         });
     };
     let blast = |_, set_out: Option<[f32; 6]>| set_out.map_or(1.0, |s| set_out_towards(s, leaning));
-    // The other way round, so that the place does not echo the listener's own.
-    let waves = round.spread.iter().rev();
+    // Others than theirs, so that the place does not echo the listener's own.
+    let waves = round.thrown.other_spread();
     ring_of_blast(round, site, there, waves, blast, &mut hear);
     if let Some(trail) = &round.trail {
         let flight = Flight::of(shot, site, shot.muzzle);
@@ -1123,7 +1205,7 @@ fn ringing_out(
             &flight,
             site,
             there,
-            trail.spread.iter().rev(),
+            trail.thrown.other_spread(),
             &mut hear,
         );
     }
@@ -1286,10 +1368,11 @@ fn scattered_shock(
         );
     }
     for (i, (path, smear, begins)) in echoes.gathered().enumerate() {
+        let echo = &trail.thrown.smeared[smear][i % ALIKE];
         play(Voice {
-            wave: trail.smeared[smear][i % ALIKE].clone(),
+            wave: echo.wave.clone(),
             at: shot.at + begins,
-            into: head.ears(path.from, path.gains),
+            into: head.ears(path.from, echo.gains(path.gains)),
         });
     }
 }
@@ -1779,13 +1862,40 @@ mod tests {
         }
     }
 
+    /// What the three bands cannot tell apart: at 200 m the air has taken all of
+    /// 30 kHz, and a good part of 8 kHz is left.
+    #[test]
+    fn an_echo_from_afar_has_no_ultrasound() {
+        let round = round(Muzzle::FlashHider);
+        let left = |echo: &Flown, hz: f64| {
+            let turn = std::f64::consts::TAU * hz / RATE;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, x) in echo.wave.iter().enumerate() {
+                let (sin, cos) = (turn * i as f64).sin_cos();
+                let part = std::f64::consts::PI * i as f64 / echo.wave.len() as f64;
+                let x = part.sin().powi(2) * f64::from(*x);
+                re += x * cos;
+                im += x * sin;
+            }
+            re.hypot(im)
+        };
+        let of = |metres: f32, hz: f64| -> f64 {
+            let alike = &round.thrown.smeared[nearest_smear(metres)];
+            alike.iter().map(|echo| left(echo, hz).powi(2)).sum()
+        };
+        let drop = |hz| 10.0 * (of(200.0, hz) / of(20.0, hz)).log10();
+        assert!(drop(30_000.0) < -40.0, "{}", drop(30_000.0));
+        assert!(drop(8_000.0) > -30.0, "{}", drop(8_000.0));
+    }
+
     /// The waves of a shot's early echoes, here and next door: two alike would
     /// make a tone of the time between them.
     #[test]
     fn no_two_early_echoes_of_a_shot_are_alike() {
         let round = round(Muzzle::FlashHider);
-        for (i, wave) in round.spread.iter().enumerate() {
-            for other in &round.spread[..i] {
+        let spread = &round.thrown.spread;
+        for (i, Flown { wave, .. }) in spread.iter().enumerate() {
+            for Flown { wave: other, .. } in &spread[..i] {
                 let both: f32 = wave.iter().zip(&other[..]).map(|(a, b)| a * b).sum();
                 let energy = |w: &[f32]| w.iter().map(|x| x * x).sum::<f32>();
                 let alike = both / (energy(wave) * energy(other)).sqrt();
