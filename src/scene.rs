@@ -10,9 +10,8 @@ use crate::air;
 use crate::arsenal::{Gun, Muzzle};
 use crate::blast::{self, Directivity};
 use crate::gas::RATE;
-use crate::head;
 use crate::interior::Burn;
-use crate::mixer::{Destination, OUTPUT_RATE, Place, Voice, Wave};
+use crate::mixer::{Destination, OUTPUT_RATE, Out, Place, Voice, Wave};
 use crate::rng::Rng;
 use crate::room::{self, Room, Spread, View, anywhere};
 use crate::shockwave::{self, Crack};
@@ -693,6 +692,16 @@ impl WayIn {
     }
 }
 
+/// Whether `mirror` reaches as far as `point` and both the listener and what is
+/// mirrored there see it.
+fn in_view(view: &View, mirror: usize, point: Vec3, listener: Vec3, mirrored: Vec3) -> bool {
+    let seen = |at: Vec3| sub(at, view.middle);
+    let point = seen(point);
+    view.reaches(mirror, point)
+        && !view.hides(mirror, seen(listener), point)
+        && !view.hides(mirror, seen(mirrored), point)
+}
+
 /// Mirror images in the flat surfaces around the listener.
 fn mirrored(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn) -> Vec<Path> {
     let view = &site.view;
@@ -709,7 +718,7 @@ fn mirrored(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn) -> Ve
             let image = along(shot.muzzle, mirror.normal, -2.0 * height);
             let way = sub(image, listener.position);
             let point = along(listener.position, way, ours / (ours + height));
-            if !view.reaches(i, sub(point, view.middle)) {
+            if !in_view(view, i, point, listener.position, shot.muzzle) {
                 return None;
             }
             let distance = length(way).max(FEWEST_METRES);
@@ -1002,7 +1011,10 @@ fn ringing_out(
     let there = mouth.inside / air::SOUND_SPEED as f32;
     let round = shot.round;
     let leaning = |way: Vec3| round.directivity.towards(dot(way, shot.aim));
-    let ears = head::ears(dot(mouth.from, head.right), [1.0; 3], head.pace);
+    let out = Out {
+        side: dot(mouth.from, head.right),
+        wide: (mouth.wide / 2.0).atan2(mouth.outside).sin(),
+    };
     let mut hear = |wave: &Wave, when: f32, inside: [f32; 3], in_lines: bool| {
         let gains: [f32; 3] = std::array::from_fn(|b| mouth.gains[b] * inside[b]);
         if is_faint(gains) {
@@ -1015,7 +1027,7 @@ fn ringing_out(
                 Destination::Beyond {
                     place: number,
                     gains,
-                    ears: ears.map(|(_, shaded)| shaded),
+                    out,
                 }
             } else {
                 head.ears(mouth.from, gains)
@@ -1050,6 +1062,8 @@ struct Mouth {
     /// From the gun to it and from it to the listener, m.
     inside: f32,
     outside: f32,
+    /// How wide what lets it out is, m.
+    wide: f32,
     /// The part of the pressure inside that they hear.
     gains: [f32; 3],
 }
@@ -1060,12 +1074,13 @@ struct Mouth {
 /// the place itself, from any distance: what counts is how much of what is
 /// round the listener the opening takes up. The walls add what they let by.
 fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Option<Mouth> {
-    let by = |at: Vec3, inside: f32, outside: f32, elsewhere: f32, seen: [f32; 3]| {
+    let by = |at: Vec3, inside: f32, outside: f32, wide: f32, elsewhere: f32, seen: [f32; 3]| {
         let air = air::transmission(f64::from(outside));
         Some(Mouth {
             from: unit(sub(at, listener)),
             inside,
             outside,
+            wide,
             gains: std::array::from_fn(|b| (elsewhere * seen[b]).sqrt() * air[b]),
         })
     };
@@ -1074,7 +1089,7 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
         Between::Opening { at, wide, shared } => {
             let (inside, outside) = (length(sub(at, gun)), length(sub(listener, at)));
             let seen = taken_up(wide * HIGH, outside);
-            return by(at, inside, outside, 1.0 - shared, [seen; 3]);
+            return by(at, inside, outside, wide, 1.0 - shared, [seen; 3]);
         }
         Between::Wall {
             around,
@@ -1089,16 +1104,19 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
     });
     let wide = shared * std::f32::consts::TAU * inside;
     let opening = taken_up(wide * HIGH, outside);
+    let whole = wall_of(theirs.room.mean_path);
     let wall = taken_up(
-        wall_of(theirs.room.mean_path),
+        whole,
         (straight - 0.75 * theirs.room.mean_path).max(1.0),
     );
     let walls = through(material, thickness);
     let by_the_wall = |b: usize| wall * walls[b] * walls[b];
     let seen = std::array::from_fn(|b| opening + by_the_wall(b));
     match around {
-        Some(bend) if opening > by_the_wall(1) => by(bend, inside, outside, 1.0 - shared, seen),
-        _ => by(gun, 0.0, straight, 1.0 - shared, seen),
+        Some(bend) if opening > by_the_wall(1) => {
+            by(bend, inside, outside, wide, 1.0 - shared, seen)
+        }
+        _ => by(gun, 0.0, straight, whole.sqrt(), 1.0 - shared, seen),
     }
 }
 
@@ -1186,7 +1204,7 @@ fn passing_bullet(
         let height = off(made);
         let way = sub(along(made, mirror.normal, -2.0 * height), listener.position);
         let point = along(listener.position, way, ours / (ours + height));
-        if height > 0.0 && view.reaches(i, sub(point, view.middle)) {
+        if height > 0.0 && in_view(view, i, point, listener.position, made) {
             let screened = way_in.by(point);
             let kept = mirror.mirrored().map(|kept| (screened * kept).sqrt());
             hear(crack, unit(way), kept);
@@ -1820,6 +1838,34 @@ mod tests {
 
     /// Over a floor the listener's image under it hears the shock a little later
     /// than they do: by the longer way aside, as steep as the shock's cone is.
+    /// Over the edge of a roof one sees the street, which goes on below the
+    /// house.
+    #[test]
+    fn a_street_does_not_echo_through_the_roof_one_stands_on() {
+        const HIGH: f32 = 10.0;
+        const HALF: f32 = 6.0;
+        let ears = 1.65;
+        let hits = std::array::from_fn(|i| {
+            let way = crate::acoustics::direction(i);
+            let down = -way[2];
+            let at = |distance: f32| Hit {
+                distance,
+                point: way.map(|x| x * distance),
+                normal: [0.0, 0.0, 1.0],
+                material: Material::Asphalt,
+            };
+            let roof = at(ears / down);
+            let is_roof = roof.point[0].abs().max(roof.point[1].abs()) < HALF;
+            (down > 0.02).then(|| if is_roof { roof } else { at((ears + HIGH) / down) })
+        });
+        let site = Site::new(Surroundings { hits });
+        let round = round(Muzzle::Bare);
+        let shot = shot(&round, [0.8, 1.5, -0.2], [0.0, 1.0, 0.0], true);
+        let paths = mirrored(&shot, &listener(), &site, &WayIn::Free);
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].distance < 5.0, "{}", paths[0].distance);
+    }
+
     #[test]
     fn a_passing_bullet_echoes_off_the_ground() {
         let round = round(Muzzle::Suppressor);

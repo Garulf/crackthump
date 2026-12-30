@@ -383,6 +383,22 @@ impl View {
         found
     }
 
+    /// Whether something else stands before the point of a mirror that is seen
+    /// at `point` from `from`, both seen from the middle.
+    pub fn hides(&self, mirror: usize, from: Vec3, point: Vec3) -> bool {
+        /// What is as good as at the mirror hides nothing.
+        const BEFORE: f32 = 0.95;
+        let way = sub(point, from);
+        (self.planes.iter().enumerate()).any(|(i, plane)| {
+            let closing = -dot(way, plane.normal);
+            let part = (dot(from, plane.normal) - plane.offset) / closing;
+            i != mirror
+                && closing > 1e-4
+                && (1e-3..BEFORE).contains(&part)
+                && self.reaches(i, along(from, way, part))
+        })
+    }
+
     /// Whether a plane reaches `point`, seen from the middle.
     pub fn reaches(&self, plane: usize, point: Vec3) -> bool {
         self.sky[patch(unit(point))] & (1 << plane) != 0

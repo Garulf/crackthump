@@ -82,9 +82,19 @@ pub enum Destination {
         place: u32,
         /// How strongly it is set ringing for the listener.
         gains: [f32; 3],
-        /// Each ear's share of it.
-        ears: [[f32; 3]; 2],
+        /// Where it gets out to them.
+        out: Out,
     },
+}
+
+/// Where a place's ringing comes from, for a listener outside.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Out {
+    /// As for [`head::ears`].
+    pub side: f32,
+    /// How far to each side of its middle it reaches, seen from the listener:
+    /// the sine of the angle.
+    pub wide: f32,
 }
 
 impl Destination {
@@ -103,10 +113,7 @@ impl Destination {
             Self::Ears(_) | Self::Head { .. } => (self.ears().iter().flatten())
                 .map(|(_, gains)| top(gains))
                 .fold(0.0, f32::max),
-            Self::Place(gains) => top(gains),
-            Self::Beyond { gains, ears, .. } => {
-                top(gains) * ears.iter().map(top).fold(0.0, f32::max)
-            }
+            Self::Place(gains) | Self::Beyond { gains, .. } => top(gains),
         }
     }
 }
@@ -241,15 +248,10 @@ impl From<Voice> for Playing {
     fn from(mut voice: Voice) -> Self {
         let crossover = &*OURS;
         let loud = voice.wave.peak * voice.into.loud();
-        let fit = |gains: &mut [f32; 3]| *gains = crossover.fit(*gains);
         let ears = fitted(crossover, voice.into.ears().unwrap_or_default());
         match &mut voice.into {
             Destination::Ears(_) | Destination::Head { .. } => {}
-            Destination::Place(gains) => fit(gains),
-            Destination::Beyond { gains, ears, .. } => {
-                fit(gains);
-                ears.iter_mut().for_each(fit);
-            }
+            Destination::Place(gains) | Destination::Beyond { gains, .. } => *gains = crossover.fit(*gains),
         }
         Self {
             loud,
@@ -322,8 +324,8 @@ impl Mixer {
             crossover: Crossover::at(f64::from(OUTPUT_RATE)),
             coming: BinaryHeap::with_capacity(MOST_COMING),
             playing: Vec::with_capacity(MOST_VOICES),
-            places: Vec::with_capacity(PLACES + 1),
-            beyond: Vec::with_capacity(PLACES_BEYOND + 1),
+            places: Vec::with_capacity(PLACES + LEAVING),
+            beyond: Vec::with_capacity(PLACES_BEYOND + LEAVING),
             send: vec![0.0; BLOCK],
             world: vec![[0.0; 2]; BLOCK],
             pace: Pace::new(BLOCK),
@@ -433,26 +435,43 @@ impl Mixer {
         }
     }
 
-    /// Moves the listener to another place; the last one goes on ringing.
+    /// Moves the listener to another place; the last ones go on ringing.
     pub fn enter(&mut self, place: Place) {
-        if self.places.len() == PLACES {
+        if self.places.len() == self.places.capacity() {
             let left = self.places.remove(0);
             self.discard(Spent::Place(left));
         }
         self.places.push(place);
+        let staying = self.places.len().saturating_sub(PLACES);
+        self.places[..staying].iter_mut().for_each(Place::leave);
     }
 
     /// A place that guns are heard in from outside, by the number that their
     /// voices name it by. It takes over from the one [`PLACES_BEYOND`] before it,
     /// whose late voices then ring nowhere.
     pub fn enter_beyond(&mut self, number: u32, place: Place) {
-        let slot = |number: u32| number as usize % PLACES_BEYOND;
-        let goes = (self.beyond.iter()).position(|b| slot(b.number) == slot(number));
-        if let Some(goes) = goes {
-            let left = self.beyond.remove(goes);
+        if self.beyond.len() == self.beyond.capacity() {
+            let first = self.beyond.iter().position(|b| b.place.level < 1.0);
+            let left = self.beyond.remove(first.unwrap_or(0));
             self.discard(Spent::Place(left.place));
         }
+        let slot = |number: u32| number as usize % PLACES_BEYOND;
+        for left in (self.beyond.iter_mut()).filter(|b| slot(b.number) == slot(number)) {
+            left.place.leave();
+        }
         self.beyond.push(Beyond::new(number, place));
+    }
+
+    /// Hands over the places that have faded out.
+    fn let_go(&mut self) {
+        while let Some(i) = self.places.iter().position(Place::is_gone) {
+            let left = self.places.remove(i);
+            self.discard(Spent::Place(left));
+        }
+        while let Some(i) = self.beyond.iter().position(|b| b.place.is_gone()) {
+            let left = self.beyond.remove(i);
+            self.discard(Spent::Place(left.place));
+        }
     }
 
     fn discard(&mut self, spent: Spent) {
@@ -500,11 +519,12 @@ impl Mixer {
             self.take_up(self.now + block.len() as u64);
             for playing in &mut self.playing {
                 let mut send: &mut [f32] = &mut self.send;
-                if let Destination::Beyond { place, ears, .. } = playing.voice.into {
-                    let Some(beyond) = self.beyond.iter_mut().find(|b| b.number == place) else {
+                if let Destination::Beyond { place, out, .. } = playing.voice.into {
+                    let newest = self.beyond.iter_mut().rev().find(|b| b.number == place);
+                    let Some(beyond) = newest else {
                         continue;
                     };
-                    beyond.towards = ears;
+                    beyond.turn_to(out, playing.pace, &self.crossover);
                     beyond.is_sent = true;
                     send = &mut beyond.send;
                 }
@@ -527,6 +547,7 @@ impl Mixer {
             for beyond in &mut self.beyond {
                 beyond.add(&self.crossover, block);
             }
+            self.let_go();
             self.now = end;
         }
     }
@@ -599,6 +620,8 @@ fn read(wave: &[f32], begin: f32, frames: usize, mut each: impl FnMut(usize, f32
 }
 
 const LINES: usize = 16;
+/// How many places at once may be fading out.
+const LEAVING: usize = 3;
 
 /// The reverberation of one place: sixteen delays as long as its sound takes
 /// between walls, feeding each other through a loss-free mix, with the loss
@@ -614,6 +637,9 @@ pub struct Place {
     quiet_for: usize,
     longest: usize,
     asleep: bool,
+    /// How much of it is heard, and what goes off that each frame.
+    level: f32,
+    falls: f32,
 }
 
 /// A place heard from outside, as from where its sound gets out.
@@ -623,10 +649,53 @@ struct Beyond {
     /// What the voices of this block bring it, if any do.
     send: [f32; BLOCK],
     is_sent: bool,
-    /// Each ear's gains, and those of the shot heard last, which they follow.
-    ears: [[f32; 3]; 2],
-    towards: [[f32; 3]; 2],
+    /// Where the shot heard last let it out and at which pace, what each ear
+    /// gets of that, and what they get now, which follows it.
+    from: Option<(Out, f32)>,
+    towards: Heard,
+    now: Heard,
     bands: [Bands; 2],
+    /// The last of what both ears hear alike, for the farther one.
+    alike: [f32; BLOCK],
+}
+
+/// How two ears hear a place's ringing from outside.
+#[derive(Clone, Copy, Default)]
+struct Heard {
+    /// Each ear's lateness, frames, and gains.
+    ears: EachEar,
+    /// The parts of the pressure that they hear alike and each for itself.
+    parts: [f32; 2],
+}
+
+impl Heard {
+    fn new(out: Out, pace: f32, crossover: &Crossover) -> Self {
+        /// How far apart the ears are for sound that bends round the head, m,
+        /// and the pitch to go by, Hz.
+        const APART: f32 = 0.2;
+        const PITCH: f32 = 1000.0;
+        // Of a source that wide, each part of which sounds by itself.
+        let turns = std::f32::consts::TAU * PITCH * pace * APART / air::SOUND_SPEED as f32;
+        let x = (turns * out.wide).max(1e-3);
+        let alike = (x.sin() / x).max(0.0);
+        let frames = pace * OUTPUT_RATE as f32;
+        Self {
+            ears: fitted(crossover, head::ears(out.side, [1.0; 3], pace))
+                .map(|(late, gains)| (late * frames, gains)),
+            parts: [0.5 * (1.0 + alike), 0.5 * (1.0 - alike)].map(f32::sqrt),
+        }
+    }
+
+    fn follow(&mut self, wanted: &Self) {
+        /// Of the way to where it is to be, a block.
+        const FOLLOWS: f32 = 0.2;
+        let follow = |now: &mut f32, wanted: f32| *now += FOLLOWS * (wanted - *now);
+        for ((late, gains), wanted) in self.ears.iter_mut().zip(wanted.ears) {
+            follow(late, wanted.0);
+            (gains.iter_mut().zip(wanted.1)).for_each(|(now, wanted)| follow(now, wanted));
+        }
+        (self.parts.iter_mut().zip(wanted.parts)).for_each(|(now, wanted)| follow(now, wanted));
+    }
 }
 
 impl Beyond {
@@ -636,21 +705,27 @@ impl Beyond {
             place,
             send: [0.0; BLOCK],
             is_sent: false,
-            ears: [[0.0; 3]; 2],
-            towards: [[0.0; 3]; 2],
+            from: None,
+            towards: Heard::default(),
+            now: Heard::default(),
             bands: [Bands::default(); 2],
+            alike: [0.0; BLOCK],
+        }
+    }
+
+    fn turn_to(&mut self, out: Out, pace: f32, crossover: &Crossover) {
+        if self.from != Some((out, pace)) {
+            self.from = Some((out, pace));
+            self.towards = Heard::new(out, pace, crossover);
         }
     }
 
     fn add(&mut self, crossover: &Crossover, block: &mut [[f32; 2]]) {
-        /// Of the way to new gains, a block.
-        const FOLLOWS: f32 = 0.2;
         if self.place.asleep {
-            self.ears = self.towards;
+            self.now = self.towards;
         }
-        for (now, wanted) in (self.ears.iter_mut().flatten()).zip(self.towards.iter().flatten()) {
-            *now += FOLLOWS * (wanted - *now);
-        }
+        let was = self.now;
+        self.now.follow(&self.towards);
         let mut heard = [[0.0; 2]; BLOCK];
         let is_sent = std::mem::take(&mut self.is_sent);
         let send = is_sent.then_some(&self.send[..block.len()]);
@@ -661,11 +736,27 @@ impl Beyond {
         if self.place.asleep {
             return;
         }
-        for (frame, heard) in block.iter_mut().zip(heard) {
-            for ear in 0..2 {
-                frame[ear] += crossover.weigh(&mut self.bands[ear], heard[ear], self.ears[ear]);
+        // The last frames of what is alike, then those of this block.
+        let mut alike = [0.0; 2 * BLOCK];
+        alike[..BLOCK].copy_from_slice(&self.alike);
+        for (alike, heard) in alike[BLOCK..].iter_mut().zip(&heard) {
+            *alike = std::f32::consts::FRAC_1_SQRT_2 * (heard[0] + heard[1]);
+        }
+        let [both, each] = self.now.parts;
+        for (i, (frame, heard)) in block.iter_mut().zip(heard).enumerate() {
+            let apart = std::f32::consts::FRAC_1_SQRT_2 * (heard[0] - heard[1]);
+            let part = (i + 1) as f32 / BLOCK as f32;
+            for (ear, own) in [apart, -apart].into_iter().enumerate() {
+                let (late, gains) = self.now.ears[ear];
+                let late = was.ears[ear].0 + part * (late - was.ears[ear].0);
+                let at = (BLOCK + i) as f32 - late;
+                let (whole, between) = (at as usize, at.fract());
+                let alike = alike[whole] + between * (alike[(whole + 1).min(BLOCK + i)] - alike[whole]);
+                let x = both * alike + each * own;
+                frame[ear] += crossover.weigh(&mut self.bands[ear], x, gains);
             }
         }
+        self.alike.copy_from_slice(&alike[block.len()..][..BLOCK]);
     }
 }
 
@@ -682,13 +773,18 @@ impl Place {
         /// On average the lines are 1.5 crossings long; what they ring with
         /// has to be sent after the shot itself.
         const LONGEST: f32 = RINGS_AFTER / 1.5;
-        let crossing = (room.mean_path / air::SOUND_SPEED as f32).clamp(0.012, LONGEST);
+        /// The more delay in all, the denser the resonances and the less a long
+        /// tail sounds of metal: in a small room the lines take a few crossings
+        /// at once.
+        const SHORTEST: f32 = 0.012;
+        let crossing = (room.mean_path / air::SOUND_SPEED as f32).max(1e-3);
+        let crossing = (crossing * (SHORTEST / crossing).ceil().max(1.0)).min(LONGEST);
+        // No two rooms ring at the same pitches, however alike their sizes.
+        let own = (room.mean_path * 7.3).fract();
         std::array::from_fn(|i| {
             // Golden-ratio spacing: no two lengths share an echo. Longer than
-            // the way between walls, whose first echoes are heard on their
-            // own: the more delay in all, the denser the resonances and the
-            // less a long tail sounds of metal.
-            let spread = 0.5 + 2.0 * ((i as f32 + 0.5) * 0.618_034).fract();
+            // the way between walls, whose first echoes are heard on their own.
+            let spread = 0.5 + 2.0 * ((i as f32 + 0.5 + own) * 0.618_034).fract();
             ((crossing * spread * rate) as usize | 1).max(31)
         })
     }
@@ -729,7 +825,19 @@ impl Place {
             quiet_for: 0,
             longest: lengths.into_iter().fold(0, usize::max),
             asleep: true,
+            level: 1.0,
+            falls: 0.0,
         }
+    }
+
+    /// Fades it out, to be let go.
+    fn leave(&mut self) {
+        const SECONDS: f32 = 0.15;
+        self.falls = 1.0 / (SECONDS * OUTPUT_RATE as f32);
+    }
+
+    fn is_gone(&self) -> bool {
+        self.falls > 0.0 && (self.asleep || self.level == 0.0)
     }
 
     fn hush(&mut self) {
@@ -759,10 +867,15 @@ impl Place {
                     .crossover
                     .weigh(&mut line.bands, line.buffer[line.at], line.kept);
             }
+            let mut heard = [0.0; 2];
             for (l, x) in x.iter().enumerate() {
                 // Two rows of a Hadamard matrix: the ears get unrelated sums.
-                frame[0] += if l & 1 == 0 { *x } else { -*x };
-                frame[1] += if l & 2 == 0 { *x } else { -*x };
+                heard[0] += if l & 1 == 0 { *x } else { -*x };
+                heard[1] += if l & 2 == 0 { *x } else { -*x };
+            }
+            self.level = (self.level - self.falls).max(0.0);
+            for (frame, heard) in frame.iter_mut().zip(heard) {
+                *frame += self.level * heard;
             }
             hadamard(&mut x);
             let sent = send.map_or(0.0, |s| s[i]);
@@ -1029,12 +1142,111 @@ mod tests {
         for number in [0, 1, 0] {
             mixer.enter_beyond(number, Place::new(&Room::OPEN));
         }
+        mixer.render(&mut [[0.0; 2]; BLOCK]);
         assert_eq!((mixer.beyond.len(), mixer.spent.len()), (2, 1));
         for number in 0..2 * PLACES_BEYOND as u32 {
             mixer.enter_beyond(number, Place::new(&Room::OPEN));
+            mixer.render(&mut [[0.0; 2]; BLOCK]);
         }
         assert_eq!(mixer.beyond.len(), PLACES_BEYOND);
         assert!((mixer.beyond.iter()).all(|b| b.number >= PLACES_BEYOND as u32));
+    }
+
+    fn hall() -> Place {
+        let walls = [9.0, 9.0, 11.0, 11.0, 8.0, 1.7].map(Some);
+        let around = boxed([0.0; 3], walls, Material::Concrete, Material::Concrete);
+        Place::new(&Room::of(&around))
+    }
+
+    /// Through three doors one after the other, while the first place rings.
+    #[test]
+    fn a_place_left_behind_is_not_cut_off() {
+        let mut mixer = Mixer::microphone();
+        mixer.enter(hall());
+        mixer.play(Voice {
+            wave: click(),
+            at: 100.0,
+            into: Destination::Place([1.0; 3]),
+        });
+        let mut out = vec![[0.0f32; 2]; 48_000];
+        mixer.render(&mut out[..14_400]);
+        (0..PLACES).for_each(|_| mixer.enter(Place::new(&Room::OPEN)));
+        mixer.render(&mut out[14_400..]);
+        let loud = |from: usize| {
+            let part = &out[from..from + 1_200];
+            (part.iter().map(|x| x[0] * x[0]).sum::<f32>() / 1_200.0).sqrt()
+        };
+        assert!(loud(14_400) > 0.5 * loud(13_200));
+        assert!(loud(18_000) > 0.05 * loud(13_200) && loud(26_000) == 0.0);
+        assert_eq!((mixer.places.len(), mixer.spent.len()), (PLACES, 2));
+    }
+
+    /// The parts of two signals that are alike, `late` frames apart, by the
+    /// frames of `out`.
+    fn alike(out: &[[f32; 2]], late: usize) -> f32 {
+        let (mut both, mut left, mut right) = (0.0, 0.0, 0.0);
+        for (l, r) in out[late..].iter().zip(out) {
+            both += l[0] * r[1];
+            left += l[0] * l[0];
+            right += r[1] * r[1];
+        }
+        both / (left * right).sqrt()
+    }
+
+    #[test]
+    fn a_hall_behind_a_far_door_rings_from_there() {
+        let heard = |out: Out| {
+            let mut mixer = Mixer::microphone();
+            mixer.enter_beyond(1, hall());
+            mixer.play(Voice {
+                // As long as a blast.
+                wave: (0..200).map(|i| (i as f32 * 0.0314).sin()).collect::<Vec<_>>().into(),
+                at: 100.0,
+                into: Destination::Beyond {
+                    place: 1,
+                    gains: [1.0; 3],
+                    out,
+                },
+            });
+            let mut out = vec![[0.0f32; 2]; 48_000];
+            mixer.render(&mut out);
+            out
+        };
+        let (ahead, right) = (0.0, 1.0);
+        let near = |side| heard(Out { side, wide: 0.03 });
+        assert!(alike(&near(ahead), 0) > 0.95);
+        let late = ((0.0875 / 343.0) * (1.0 + std::f32::consts::FRAC_PI_2) * 48_000.0) as usize;
+        let sideways = near(right);
+        assert!(alike(&sideways, late) > 0.8, "{}", alike(&sideways, late));
+        let all_round = heard(Out { side: 0.0, wide: 1.0 });
+        assert!(alike(&all_round, 0).abs() < 0.2);
+        let energy = |out: &[[f32; 2]]| out.iter().flatten().map(|x| x * x).sum::<f32>();
+        let ratio = energy(&near(ahead)) / energy(&all_round);
+        assert!((0.8..1.25).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn small_rooms_ring_each_in_their_own_way() {
+        let rings = |walls: [f32; 6]| {
+            let concrete = Material::Concrete;
+            let mut place = Place::new(&Room::of(&boxed(
+                [0.0; 3],
+                walls.map(Some),
+                concrete,
+                concrete,
+            )));
+            let mut out = vec![[0.0f32; 2]; 36_000 / BLOCK * BLOCK];
+            for (i, block) in out.chunks_mut(BLOCK).enumerate() {
+                place.add((i == 0).then_some(&[1.0; BLOCK]), block);
+            }
+            out.split_off(12_000)
+        };
+        let bathroom = rings([1.0, 1.0, 1.5, 1.5, 1.4, 1.6]);
+        for other in [[1.0, 1.0, 21.0, 21.0, 1.4, 1.6], [2.0, 2.0, 2.5, 2.5, 1.4, 1.6]] {
+            let other = rings(other);
+            let both: Vec<[f32; 2]> = (bathroom.iter().zip(&other)).map(|(a, b)| [a[0], b[0]]).collect();
+            assert!(alike(&both, 0).abs() < 0.3, "{}", alike(&both, 0));
+        }
     }
 
     #[test]
@@ -1073,7 +1285,7 @@ mod tests {
                 into: Destination::Beyond {
                     place: first,
                     gains: [1.0; 3],
-                    ears: [[1.0; 3]; 2],
+                    out: Out::default(),
                 },
             });
             let mut out = vec![[0.0f32; 2]; 48_000];
