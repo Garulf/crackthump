@@ -19,16 +19,44 @@ const PER_FRAME: f32 = 2.0;
 /// Voices heard at once, and those that are still on their way.
 const MOST_VOICES: usize = 256;
 const MOST_COMING: usize = 4096;
+/// Of [`MOST_COMING`], what is kept for voices of at least [`PLAIN`] pascals:
+/// near gunfire nobody hears a fainter one.
+const RESERVED: usize = MOST_COMING / 4;
+const PLAIN: f32 = 1.0;
 /// A voice this much weaker than the strongest of now is not heard.
 const DROWNED: f32 = 3e-4;
 const PLACES: usize = 3;
 /// Places heard from outside at once.
 pub const PLACES_BEYOND: usize = 8;
 
+/// A pressure over time at [`crate::gas::RATE`], shared by all that play it.
+#[derive(Clone)]
+pub struct Wave {
+    pressure: Arc<[f32]>,
+    peak: f32,
+}
+
+impl From<Vec<f32>> for Wave {
+    fn from(pressure: Vec<f32>) -> Self {
+        Self {
+            peak: pressure.iter().fold(0.0, |peak, p| peak.max(p.abs())),
+            pressure: pressure.into(),
+        }
+    }
+}
+
+impl std::ops::Deref for Wave {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        &self.pressure
+    }
+}
+
 /// One wave on its way to the listener.
 #[derive(Clone)]
 pub struct Voice {
-    pub wave: Arc<[f32]>,
+    pub wave: Wave,
     /// The frame it arrives at.
     pub at: f64,
     pub into: Destination,
@@ -140,7 +168,7 @@ impl Crossover {
 pub struct Playing {
     voice: Voice,
     bands: [Bands; 2],
-    /// The highest of its gains.
+    /// The most it can come to, Pa: at an ear, or what a place is sent.
     loud: f32,
     /// The world's pace when it arrived.
     pace: f32,
@@ -155,13 +183,22 @@ impl Playing {
     pub fn put_back(&mut self, frames: f64) {
         self.voice.at += frames;
     }
+
+    /// What it drowns others with. What a place is sent does not tell how loud
+    /// that place will ring for the listener.
+    fn drowns(&self) -> f32 {
+        match self.voice.into {
+            Destination::Ears(_) => self.loud,
+            Destination::Place(_) | Destination::Beyond { .. } => 0.0,
+        }
+    }
 }
 
 impl From<Voice> for Playing {
     fn from(mut voice: Voice) -> Self {
         static OURS: LazyLock<Crossover> = LazyLock::new(|| Crossover::at(f64::from(OUTPUT_RATE)));
         let crossover = &*OURS;
-        let loud = voice.into.loud();
+        let loud = voice.wave.peak * voice.into.loud();
         let fit = |gains: &mut [f32; 3]| *gains = crossover.fit(*gains);
         match &mut voice.into {
             Destination::Ears(ears) => ears.iter_mut().for_each(|(_, gains)| fit(gains)),
@@ -224,7 +261,7 @@ pub struct Mixer {
 }
 
 pub enum Spent {
-    Wave(Arc<[f32]>),
+    Wave(Wave),
     Place(Place),
 }
 
@@ -293,10 +330,16 @@ impl Mixer {
             && self.beyond.iter().all(|b| b.place.asleep)
     }
 
-    /// Takes a voice, or drops it when too many are on their way.
+    /// Takes a voice, or drops it when too many are on their way, the faint ones
+    /// first.
     pub fn play(&mut self, voice: impl Into<Playing>) {
         let coming = Coming(voice.into());
-        if self.coming.len() < MOST_COMING {
+        let room = if coming.0.loud < PLAIN {
+            MOST_COMING - RESERVED
+        } else {
+            MOST_COMING
+        };
+        if self.coming.len() < room {
             self.coming.push(coming);
         } else {
             self.discard(Spent::Wave(coming.0.voice.wave));
@@ -306,7 +349,7 @@ impl Mixer {
     /// Takes up what arrives before `end`; when that is too much, instead of
     /// the faintest.
     fn take_up(&mut self, end: u64) {
-        let strongest = self.playing.iter().map(|p| p.loud).fold(0.0, f32::max);
+        let strongest = (self.playing.iter().map(Playing::drowns)).fold(0.0, f32::max);
         while let Some(first) = self.coming.peek()
             && first.0.voice.at < end as f64
         {
@@ -356,11 +399,11 @@ impl Mixer {
     }
 
     /// A place that guns are heard in from outside, by the number that their
-    /// voices name it by: it takes over from the one that had it. Beyond
-    /// [`PLACES_BEYOND`] the first to come goes.
+    /// voices name it by. It takes over from the one [`PLACES_BEYOND`] before it,
+    /// whose late voices then ring nowhere.
     pub fn enter_beyond(&mut self, number: u32, place: Place) {
-        let had = self.beyond.iter().position(|b| b.number == number);
-        let goes = had.or((self.beyond.len() == PLACES_BEYOND).then_some(0));
+        let slot = |number: u32| number as usize % PLACES_BEYOND;
+        let goes = (self.beyond.iter()).position(|b| slot(b.number) == slot(number));
         if let Some(goes) = goes {
             let left = self.beyond.remove(goes);
             self.discard(Spent::Place(left.place));
@@ -739,8 +782,8 @@ mod tests {
     use super::*;
     use crate::acoustics::{Material, boxed};
 
-    fn click() -> Arc<[f32]> {
-        [0.0, 50.0, 100.0, 50.0, 0.0].into()
+    fn click() -> Wave {
+        vec![0.0, 50.0, 100.0, 50.0, 0.0].into()
     }
 
     #[test]
@@ -872,6 +915,55 @@ mod tests {
         assert!(peak > 50.0, "{peak}");
     }
 
+    fn plain(wave: Vec<f32>, at: f64, gain: f32) -> Voice {
+        Voice {
+            wave: wave.into(),
+            at,
+            into: Destination::Ears([(0.0, [gain; 3]); 2]),
+        }
+    }
+
+    fn peak_after(mixer: &mut Mixer, frames: usize) -> f32 {
+        let mut out = vec![[0.0f32; 2]; frames];
+        mixer.render(&mut out);
+        out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()))
+    }
+
+    /// A far blast is strong by its wave, not by its gain.
+    #[test]
+    fn a_crowd_of_weak_waves_makes_way_for_a_strong_one_from_afar() {
+        let mut mixer = Mixer::microphone();
+        for _ in 0..MOST_VOICES {
+            mixer.play(plain(vec![1e-3; 60], 100.0, 0.02));
+        }
+        mixer.play(plain(vec![1000.0; 60], 100.0, 0.01));
+        assert!(peak_after(&mut mixer, 400) > 5.0);
+    }
+
+    #[test]
+    fn a_blast_gets_in_past_thousands_of_faint_echoes_on_their_way() {
+        let mut mixer = Mixer::microphone();
+        for _ in 0..2 * MOST_COMING {
+            mixer.play(plain(vec![0.1; 60], 90_000.0, 1.0));
+        }
+        mixer.play(plain(vec![1000.0; 60], 100.0, 0.01));
+        assert!(peak_after(&mut mixer, 400) > 5.0);
+    }
+
+    /// The gun sends its place as much from any distance.
+    #[test]
+    fn what_a_place_is_sent_drowns_nothing() {
+        let mut mixer = Mixer::microphone();
+        mixer.play(Voice {
+            wave: vec![1000.0; 9600].into(),
+            at: 0.0,
+            into: Destination::Place([1.0; 3]),
+        });
+        mixer.play(plain(vec![0.1; 9600], 200.0, 1.0));
+        mixer.render(&mut [[0.0; 2]; 400]);
+        assert_eq!(mixer.playing.len(), 2);
+    }
+
     #[test]
     fn what_a_loud_voice_drowns_is_let_go() {
         let mut mixer = Mixer::microphone();
@@ -888,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn a_place_next_door_takes_over_the_number_of_another() {
+    fn a_place_next_door_takes_over_from_another() {
         let mut mixer = Mixer::microphone();
         for number in [0, 1, 0] {
             mixer.enter_beyond(number, Place::new(&Room::OPEN));
@@ -898,6 +990,7 @@ mod tests {
             mixer.enter_beyond(number, Place::new(&Room::OPEN));
         }
         assert_eq!(mixer.beyond.len(), PLACES_BEYOND);
+        assert!((mixer.beyond.iter()).all(|b| b.number >= PLACES_BEYOND as u32));
     }
 
     #[test]
@@ -1033,11 +1126,11 @@ mod tests {
     fn a_pause_does_not_bring_the_tail_up() {
         let tail = |pause: usize| {
             let mut mixer = Mixer::new();
-            let wave: Arc<[f32]> = (0..96_000)
+            let wave: Vec<f32> = (0..96_000)
                 .map(|i| if i < 400 { 100.0 } else { 0.01 } * (i as f32 * 0.05).sin())
                 .collect();
             mixer.play(Voice {
-                wave,
+                wave: wave.into(),
                 at: 100.0,
                 into: Destination::Ears([(0.0, [1.0; 3]); 2]),
             });
@@ -1057,7 +1150,7 @@ mod tests {
     /// come up within a slowed one.
     #[test]
     fn a_slowed_blast_keeps_its_shape() {
-        let blast: Arc<[f32]> = (0..600)
+        let blast: Vec<f32> = (0..600)
             .map(|i| {
                 let t = i as f32 / 60.0;
                 4_000.0 * (1.0 - t) * (-t).exp()
@@ -1069,7 +1162,7 @@ mod tests {
                 let mut out = vec![[0.0f32; 2]; 24_000];
                 mixer.render(&mut out[..4_800]);
                 mixer.play(Voice {
-                    wave: blast.clone(),
+                    wave: blast.clone().into(),
                     at: (mixer.now() + 480) as f64,
                     into: Destination::Ears([(0.0, [1.0; 3]); 2]),
                 });
@@ -1095,7 +1188,7 @@ mod tests {
     fn nothing_passes_full_scale() {
         let mut mixer = Mixer::new();
         for i in 0..40 {
-            let wave: Arc<[f32]> = vec![20_000.0; 60].into();
+            let wave: Wave = vec![20_000.0; 60].into();
             mixer.play(Voice {
                 wave,
                 at: 100.0 + f64::from(i),

@@ -1,8 +1,6 @@
 //! One shot, where it was fired, and every way its sound takes to the
 //! listener's ears.
 
-use std::sync::Arc;
-
 use crate::acoustics::{
     Between, DIRECTIONS, Hit, Surroundings, Vec3, along, diffraction, dot, length, sub, through,
     unit,
@@ -13,7 +11,7 @@ use crate::arsenal::{Gun, Muzzle};
 use crate::blast::{self, Directivity};
 use crate::gas::RATE;
 use crate::interior::Burn;
-use crate::mixer::{Destination, OUTPUT_RATE, Place, Voice};
+use crate::mixer::{Destination, OUTPUT_RATE, Place, Voice, Wave};
 use crate::rng::Rng;
 use crate::room::{self, Room, Spread, View, anywhere};
 use crate::shockwave;
@@ -50,12 +48,12 @@ const ALIKE: usize = 4;
 /// One fired round, computed ahead of time and ready to be heard from
 /// anywhere.
 pub struct Round {
-    aged: [Arc<[f32]>; AGES],
-    smeared: [[Arc<[f32]>; ALIKE]; SMEARS.len()],
+    aged: [Wave; AGES],
+    smeared: [[Wave; ALIKE]; SMEARS.len()],
     /// The echoes of each [`room::BIN`], no two alike: one wave played bin after
     /// bin would buzz.
-    spread: [Arc<[f32]>; room::BINS],
-    action: Option<Arc<[f32]>>,
+    spread: [Wave; room::BINS],
+    action: Option<Wave>,
     directivity: Directivity,
     velocity: f64,
 }
@@ -77,11 +75,11 @@ impl Round {
         }
     }
 
-    fn aged(&self, distance: f32) -> Arc<[f32]> {
+    fn aged(&self, distance: f32) -> Wave {
         self.aged[nearest_age(f64::from(distance))].clone()
     }
 
-    fn smeared(&self, seconds: f32) -> Arc<[f32]> {
+    fn smeared(&self, seconds: f32) -> Wave {
         self.smeared[nearest_smear(seconds)][0].clone()
     }
 }
@@ -242,18 +240,15 @@ pub fn compose(
     let round = shot.round;
     let (direct, through) = ways(shot, listener, between);
     let head = Head::new(listener);
-    let hear = |wave: Arc<[f32]>,
-                gains: [f32; 3],
-                path: &Path,
-                rng: &mut Rng,
-                play: &mut dyn FnMut(Voice)| {
-        let gains = unsteady(gains, path.distance, rng);
-        play(Voice {
-            wave,
-            at: shot.at + frames(path.distance),
-            into: head.ears(path.from, gains),
-        });
-    };
+    let hear =
+        |wave: Wave, gains: [f32; 3], path: &Path, rng: &mut Rng, play: &mut dyn FnMut(Voice)| {
+            let gains = unsteady(gains, path.distance, rng);
+            play(Voice {
+                wave,
+                at: shot.at + frames(path.distance),
+                into: head.ears(path.from, gains),
+            });
+        };
     for path in std::iter::once(&direct).chain(&through) {
         hear(
             round.aged(path.distance),
@@ -1485,7 +1480,7 @@ mod tests {
         let heard = voices(&shot, &corridor, &Between::Nothing);
         let action = round.action.as_ref().unwrap();
         let blast = starts(&heard[0]);
-        for echo in heard.iter().filter(|v| !Arc::ptr_eq(&v.wave, action)) {
+        for echo in heard.iter().filter(|v| !std::ptr::eq(&*v.wave, &**action)) {
             assert!(starts(echo) > blast - 10.0, "{} {blast}", starts(echo));
         }
     }
