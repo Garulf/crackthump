@@ -73,6 +73,11 @@ fn shares(way: Vec3) -> [f32; 6] {
     AXES.map(|axis| dot(axis, way).max(0.0).powi(2))
 }
 
+fn in_parts(energy: [f32; 6]) -> [f32; 6] {
+    let whole: f32 = energy.iter().sum();
+    energy.map(|part| part / whole.max(f32::MIN_POSITIVE))
+}
+
 /// The place as a reverberant space.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
@@ -87,6 +92,9 @@ pub struct Room {
     /// Which way the sound of each bin set out: the shares that went along
     /// each of [`AXES`].
     pub set_out: [[f32; 6]; BINS],
+    /// Which way it goes when it is heard, likewise, and at the end what comes
+    /// after [`RINGS_AFTER`].
+    pub comes: [[f32; 6]; BINS + 1],
     /// What of it goes nearly level when it is heard, before and after
     /// [`RINGS_AFTER`]. In a flat place that meets the fewest surfaces, and it is
     /// what gets out by a door to someone far off.
@@ -236,6 +244,7 @@ impl Room {
         mean_path: 40.0,
         early: [[0.0; 3]; BINS],
         set_out: [[1.0 / 6.0; 6]; BINS],
+        comes: [[1.0 / 6.0; 6]; BINS + 1],
         level: [Level::EVEN; 2],
         ringing: [0.0; 3],
         lateness: [0.05; 3],
@@ -287,10 +296,8 @@ impl Room {
                 Self::OPEN.mean_path
             },
             early: heard.early.map(|bin| bin.map(share)),
-            set_out: std::array::from_fn(|i| {
-                let energy: f32 = heard.early[i].iter().sum();
-                heard.set_out[i].map(|x| x / energy.max(f32::MIN_POSITIVE))
-            }),
+            set_out: heard.set_out.map(in_parts),
+            comes: heard.comes.map(in_parts),
             level: heard.level.map(|(level, whole)| level.of(whole)),
             ringing: heard.late.map(share),
             lateness: std::array::from_fn(|b| {
@@ -506,6 +513,8 @@ struct Heard {
     early: [[f32; 3]; BINS],
     /// The energy over all bands by the way it set out.
     set_out: [[f32; 6]; BINS],
+    /// The same by the way it goes there, and at the end of all that is late.
+    comes: [[f32; 6]; BINS + 1],
     /// What was going nearly level and all of it, before and after
     /// [`RINGS_AFTER`].
     level: [(Level, f32); 2],
@@ -524,6 +533,7 @@ impl Heard {
             lost_per_m: air::BANDS_HZ.map(|f| air::absorption_db_per_m(f) as f32 / 4.343),
             early: [[0.0; 3]; BINS],
             set_out: [[0.0; 6]; BINS],
+            comes: [[0.0; 6]; BINS + 1],
             level: Default::default(),
             late: [0.0; 3],
             moment: [0.0; 3],
@@ -547,12 +557,16 @@ impl Heard {
         let way = ray.flown + nearest.max(0.0);
         let when = way / air::SOUND_SPEED as f32;
         let bin = (when / BIN) as usize;
+        let goes_by = shares(goes);
         for (b, e) in ray.energy.into_iter().enumerate() {
             let came = e * (-self.lost_per_m[b] * way).exp() * chord / self.volume;
             let (level, whole) = &mut self.level[usize::from(bin >= BINS)];
             *whole += came;
             if goes[2].abs() < LEVEL {
                 level.add(goes, came);
+            }
+            for (sum, share) in self.comes[bin.min(BINS)].iter_mut().zip(goes_by) {
+                *sum += share * came;
             }
             if bin < BINS {
                 self.early[bin][b] += came;

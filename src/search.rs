@@ -86,9 +86,13 @@ enum Step {
     /// In sight: how far off the opening is, and how far it reaches.
     Mouth(usize),
     Side(usize),
+    /// In the same place: whether a door is behind the listener.
+    Behind,
     /// How far exactly, if that is near.
     Post(usize),
     ToPost(usize),
+    /// So narrow that others may let more by.
+    Slit,
     /// In sight, and what stands close beside the way.
     Close(usize),
     /// The same, closer.
@@ -112,6 +116,18 @@ struct Front {
     middle: Vec3,
     thickness: f32,
     material: Material,
+}
+
+impl Front {
+    fn between(theirs: Hit, ours: Hit) -> Self {
+        let through = sub(theirs.point, ours.point);
+        Self {
+            faces: [theirs, ours],
+            middle: along(ours.point, through, 0.5),
+            thickness: length(through).max(0.02),
+            material: ours.material,
+        }
+    }
 }
 
 /// Two bends one after the other, where one does not lead round.
@@ -185,6 +201,8 @@ pub struct Search {
     /// The same, m, for left, right, below and above, as far as is known: still
     /// in the opening, and beside it.
     posts: [Option<[f32; 2]>; 4],
+    /// Which way a door behind the listener leads.
+    leads: Option<Vec3>,
 }
 
 impl Pair {
@@ -245,6 +263,7 @@ impl Search {
             inside: 0.0,
             sides: [0.0; 2],
             posts: [None; 4],
+            leads: None,
         }
     }
 
@@ -437,7 +456,7 @@ impl Search {
     fn opening(&self) -> Between {
         /// Beyond this an opening is as wide as the place.
         const WIDEST: f32 = 0.42 * PI;
-        if self.inside <= 0.0 || self.shared >= 1.0 {
+        if self.leads.is_none() && (self.inside <= 0.0 || self.shared >= 1.0) {
             return match self.close {
                 [None, None, None, None] => Between::Nothing,
                 close => Between::Edges(close),
@@ -453,15 +472,26 @@ impl Search {
             0.3
         };
         let [x, y, _] = self.straight();
-        Between::Opening {
-            at: along(
-                along(self.gun, self.straight(), self.inside),
-                unit([-y, x, 0.0]),
-                0.5 * (left - right),
-            ),
-            wide: (left + right).max(least),
-            tall: [2, 3].map(|side| self.posts[side].map(|[free, shut]| 0.5 * (free + shut))),
-            shared: self.shared,
+        let at = along(
+            along(self.gun, self.straight(), self.inside),
+            unit([-y, x, 0.0]),
+            0.5 * (left - right),
+        );
+        let wide = (left + right).max(least);
+        let tall = [2, 3].map(|side| self.posts[side].map(|[free, shut]| 0.5 * (free + shut)));
+        match self.leads {
+            Some(leads) => Between::Behind {
+                at,
+                wide,
+                tall,
+                leads,
+            },
+            None => Between::Opening {
+                at,
+                wide,
+                tall,
+                shared: self.shared,
+            },
         }
     }
 
@@ -776,8 +806,9 @@ impl Search {
                     Step::Post(0)
                 }
             }
+            Step::Behind => self.look_behind(look, view)?,
             Step::Post(side) => {
-                self.posts[side] = self.post_beside(look, side)?;
+                self.posts[side] = self.post_beside(look, side)?.or(self.posts[side]);
                 if self.posts[side].is_some() {
                     Step::ToPost(side)
                 } else {
@@ -788,6 +819,7 @@ impl Search {
                 self.close_in_on_post(look, side)?;
                 self.after_post(side)
             }
+            Step::Slit => self.beside_the_slit(look)?,
             Step::Close(side) => {
                 self.close[side] = self.edge_beside(look, side)?;
                 if self.close[side].is_some() {
@@ -1021,7 +1053,12 @@ impl Search {
         let Some(front) = look.look(self.listener, self.gun, Some(self.gun))? else {
             let same = matches!(
                 self.before,
-                Some(Between::Nothing | Between::Edges(_) | Between::Opening { .. })
+                Some(
+                    Between::Nothing
+                        | Between::Edges(_)
+                        | Between::Opening { .. }
+                        | Between::Behind { .. }
+                )
             );
             let beside = length(sub(self.gun, self.listener)) < BESIDE;
             if beside {
@@ -1035,13 +1072,7 @@ impl Search {
             });
         };
         let back = look.look(self.gun, self.listener, Some(self.gun))?;
-        let through = sub(back.map_or(front.point, |h| h.point), front.point);
-        self.front = Some(Front {
-            faces: [back.unwrap_or(front), front],
-            middle: along(front.point, through, 0.5),
-            thickness: length(through).max(0.02),
-            material: front.material,
-        });
+        self.front = Some(Front::between(back.unwrap_or(front), front));
         if !self.all
             && let Some(Between::Wall { around, .. }) = self.before
             && self.still_leads(look, around)?
@@ -1553,7 +1584,7 @@ impl Search {
     /// What comes next for a gun in sight.
     fn apart(&mut self) -> Step {
         if self.together() == 1.0 {
-            return Step::Close(0);
+            return Step::Behind;
         }
         self.inside = 0.0;
         Step::Mouth(0)
@@ -1623,16 +1654,108 @@ impl Search {
         } else if self.inside > 0.0 {
             Step::Side(0)
         } else {
-            Step::Close(0)
+            Step::Behind
         })
     }
 
+    /// Whether the gun does not see what the listener sees behind them, for a wall
+    /// close by on either hand: they stand at a door.
+    fn look_behind<L: Look>(
+        &mut self,
+        look: &mut L,
+        view: &Outlook<LEVEL>,
+    ) -> Result<Step, L::Error> {
+        /// How far they may be past the door, or before it, m.
+        const NEAR: [f32; 2] = [0.4, 1.6];
+        /// Of what is far off only the way there counts, m.
+        const SEEN: f32 = 8.0;
+        let straight = self.straight();
+        let ahead = |point: Vec3| dot(sub(point, self.gun), straight);
+        let apart = length(sub(self.listener, self.gun));
+        let mut seen: [Option<(Vec3, Option<Hit>)>; LEVEL] = [None; LEVEL];
+        for (i, seen) in seen.iter_mut().enumerate() {
+            let way = view.way(i as f32);
+            if dot(way, straight) > 0.1 {
+                let point = along(self.listener, way, view.clear[i].min(SEEN));
+                *seen = Some((point, look.look(self.gun, point, Some(self.gun))?));
+            }
+        }
+        let seen = seen.iter().flatten();
+        let is_wall = |hit: &&Hit| {
+            let off = ahead(hit.point) - apart;
+            dot(hit.normal, straight) < -0.5 && (-NEAR[0]..NEAR[1]).contains(&off)
+        };
+        let walls = seen.clone().filter_map(|(_, hit)| hit.as_ref());
+        let nearest = |a: &&Hit, b: &&Hit| ahead(a.point).total_cmp(&ahead(b.point));
+        let Some(wall) = walls.filter(is_wall).min_by(nearest) else {
+            return Ok(Step::Close(0));
+        };
+        let inside = ahead(wall.point) + 0.5 * OFF_THE_WALL;
+        // How far to either side of the straight way they still see each other's
+        // there, and no more.
+        let mut posts = [[0.0f32, f32::INFINITY]; 2];
+        for (point, hit) in seen {
+            let part = inside / ahead(*point);
+            if part < 1.0 {
+                let aside = self.aside(along(self.gun, sub(*point, self.gun), part));
+                let [free, shut] = &mut posts[usize::from(aside < 0.0)];
+                match hit {
+                    None => *free = free.max(aside.abs()),
+                    Some(_) => *shut = shut.min(aside.abs()),
+                }
+            }
+        }
+        if posts
+            .iter()
+            .any(|[free, shut]| !shut.is_finite() || free > shut)
+        {
+            return Ok(Step::Close(0));
+        }
+        let [x, y, _] = wall.normal;
+        self.leads = Some(unit([-x, -y, 0.0]));
+        self.inside = inside;
+        self.posts[..2].copy_from_slice(&posts.map(Some));
+        Ok(Step::Post(0))
+    }
+
     fn after_post(&mut self, side: usize) -> Step {
-        if side + 1 < self.posts.len() {
+        /// Narrower than this it is no more than a way round the wall, as any, m.
+        const SLIT: f32 = 0.25;
+        let half = |post: Option<[f32; 2]>| post.map(|[free, shut]| 0.5 * (free + shut));
+        let wide = half(self.posts[0]).zip(half(self.posts[1]));
+        if side == 1 && wide.is_some_and(|(left, right)| left + right < SLIT) {
+            Step::Slit
+        } else if side + 1 < self.posts.len() {
             Step::Post(side + 1)
         } else {
             self.finish()
         }
+    }
+
+    /// The wall that a slit is in, from either side: seen aslant, each may see it
+    /// by another edge.
+    fn beside_the_slit<L: Look>(&mut self, look: &mut L) -> Result<Step, L::Error> {
+        const INTO: f32 = 0.05;
+        /// What is thinner has more of them beside, as a fence has, m.
+        const WALL: f32 = 0.15;
+        let apart = length(sub(self.listener, self.gun));
+        let mut faces = [None; 2];
+        for (face, from) in faces.iter_mut().zip([self.gun, self.listener]) {
+            for side in 0..2 {
+                let shut = self.posts[side].map_or(0.0, |[_, shut]| shut);
+                let way = unit(sub(self.in_the_opening(side, shut + INTO), from));
+                *face = face.or(look.look(from, along(from, way, apart), Some(self.gun))?);
+            }
+        }
+        let [Some(theirs), Some(ours)] = faces else {
+            return Ok(Step::Post(2));
+        };
+        let front = Front::between(theirs, ours);
+        if front.thickness < WALL {
+            return Ok(Step::Post(2));
+        }
+        (self.front, self.shared) = (Some(front), 0.0);
+        Ok(Step::Over(0))
     }
 
     /// The way beside the wall that was found last, from a little higher or lower:
@@ -1814,7 +1937,7 @@ mod tests {
             Ok(nearest.map(|(on, normal)| Hit {
                 distance: on * length(way),
                 point: along(from, way, on),
-                normal: unit(normal),
+                normal: unit(normal.map(|x| -x * dot(normal, way).signum())),
                 material: Material::Brick,
             }))
         }
@@ -1934,6 +2057,51 @@ mod tests {
                 }
                 wall => panic!("{y}: {wall:?}"),
             }
+        }
+    }
+
+    /// A camera that follows whoever leaves a room is the last to go out by the
+    /// door: until it is well past that, what rings behind it is another place.
+    #[test]
+    fn a_listener_who_backs_through_a_door_is_never_in_both_places() {
+        let mut plan = Plan::room(6.0, 14.0, 1.4);
+        for listener in [6.0, 5.3, 5.1, 4.95, 4.9, 4.85, 4.7, 4.5, 4.2] {
+            let found = plan.between([0.1, listener - 3.6, 0.0], [0.1, listener, 0.0]);
+            let (Between::Opening { at, wide, .. } | Between::Behind { at, wide, .. }) = found
+            else {
+                panic!("{listener}: {found:?}");
+            };
+            assert!((at[1] - 4.9).abs() < 0.3, "{listener}: {at:?}");
+            assert!((1.1..1.7).contains(&wide), "{listener}: {wide}");
+            assert_eq!(
+                matches!(found, Between::Behind { .. }),
+                listener < 5.05,
+                "{listener}"
+            );
+        }
+    }
+
+    /// Two doors on, a gun seen by a hand's breadth between their posts is heard
+    /// by all of them.
+    #[test]
+    fn a_slit_between_posts_is_not_the_only_way() {
+        let wall = |x: f32, y: [f32; 2]| [[x - 0.1, x + 0.1], y, [-1.5, 1.5]];
+        let gaps = [[-12.0, -3.0], [-1.8, 1.0], [2.2, 5.0], [6.2, 12.0]];
+        let mut plan = Plan {
+            window: None,
+            blocks: (gaps.iter().flat_map(|y| [-1.5, 1.5].map(|x| wall(x, *y))))
+                .chain([-5.0, 5.0].map(|x| wall(x, [-12.0, 12.0])))
+                .collect(),
+            walls: vec![],
+            high: 1.5,
+            rays: 0,
+        };
+        for y in [-3.87, -3.77, -3.57, -3.37, -3.17, -3.07] {
+            let found = plan.between([0.13, y, 0.0], [3.4, 8.7, 0.0]);
+            let Between::Wall { shared, .. } = found else {
+                panic!("{y}: {found:?}");
+            };
+            assert!(shared > 0.02, "{y}: {shared}");
         }
     }
 

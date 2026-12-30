@@ -210,6 +210,16 @@ pub enum Between {
         /// As for a wall.
         shared: f32,
     },
+    /// Nothing, but the listener has a door at their back: what they see by it is
+    /// another place than the gun's.
+    Behind {
+        /// As of an opening.
+        at: Vec3,
+        wide: f32,
+        tall: [Option<f32>; 2],
+        /// Which way it leads, away from the gun.
+        leads: Vec3,
+    },
     Wall {
         /// The best way around.
         around: Option<Way>,

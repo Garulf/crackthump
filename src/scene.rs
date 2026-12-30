@@ -648,9 +648,20 @@ pub fn compose(
         since,
         there,
     } = reverberant(shot, listener, direct, site, between);
+    let threshold = Threshold::of(shot, listener, site, between);
+    let later = threshold
+        .as_ref()
+        .map_or(0.0, |door| door.late() * door.farther);
+    let (since, there) = (
+        since + frames(later),
+        there - later / air::SOUND_SPEED as f32,
+    );
     let off = sub(shot.muzzle, listener.position);
     let leaning = |way: Vec3| round.directivity.towards(dot(way, shot.aim));
-    let is_in = matches!(between, Between::Nothing | Between::Edges(_));
+    let is_in = matches!(
+        between,
+        Between::Nothing | Between::Edges(_) | Between::Behind { .. }
+    );
     // How strongly the place rings by then, against by a shot beside the
     // listener that sounded alike all round, where that would be `as_near`.
     let leaves_again = match &ours {
@@ -666,7 +677,8 @@ pub fn compose(
         None => as_near,
     };
     let blast = |after: f32, set_out: Option<[f32; 6]>| {
-        spread(after, set_out.map_or(1.0, |s| set_out_towards(s, leaning)))
+        let near = spread(after, set_out.map_or(1.0, |s| set_out_towards(s, leaning)));
+        (threshold.as_ref()).map_or(near, |door| door.rings(near, after))
     };
     let mut hear = |echo: &Flown, when: f32, gains: [f32; 3], in_lines: bool| {
         let gains = std::array::from_fn(|b| fed[b] * gains[b]);
@@ -695,13 +707,16 @@ pub fn compose(
     );
     if let Some(trail) = round.trail.as_ref().filter(|_| is_in) {
         let flight = Flight::of(shot, site, listener.position);
+        let ours = (threshold.as_ref()).map_or(1.0, |door| (1.0 - door.late()).sqrt());
         ring_of_bullet(
             trail,
             &flight,
             site,
             there,
             trail.thrown.spread.iter(),
-            &mut hear,
+            &mut |echo, when, gains, in_lines| {
+                hear(echo, when, gains.map(|gain| ours * gain), in_lines);
+            },
         );
     }
 
@@ -709,6 +724,9 @@ pub fn compose(
         ringing_out(shot, listener, between, theirs, &head, &mut play);
     }
     if shot.own || direct.distance < 25.0 {
+        let rings =
+            (threshold.as_ref()).map_or(1.0, |door| door.rings(1.0, room::RINGS_AFTER).sqrt());
+        let fed = fed.map(|gain| rings * gain);
         working_action(shot, &ways, fed, site, &head, &mut play);
     }
     if !matches!(between, Between::Wall { .. }) {
@@ -789,7 +807,7 @@ pub(crate) fn past_the_edges(gun: Vec3, listener: Vec3, between: &Between) -> [f
                 tall[1].map(level(1.0)),
             ]
         }
-        Between::Nothing | Between::Wall { .. } => return [1.0; 3],
+        Between::Nothing | Between::Behind { .. } | Between::Wall { .. } => return [1.0; 3],
     };
     between_edges(gun, edges, listener)
 }
@@ -816,6 +834,8 @@ struct Door {
     at: Vec3,
     wide: f32,
     tall: [Option<f32>; 2],
+    /// Which way it leads, level, away from the gun.
+    leads: Vec3,
     gun: Vec3,
     listener: Vec3,
     /// Where what throws it back has to be.
@@ -855,6 +875,7 @@ impl Door {
             at: along(edge, [x / aside, y / aside, 0.0], 0.5 * wide),
             wide,
             tall: [None; 2],
+            leads: through,
             gun,
             listener,
             side: Side::Gun,
@@ -902,6 +923,80 @@ impl Door {
     }
 }
 
+fn level([x, y, _]: Vec3) -> Vec3 {
+    unit([x, y, 0.0])
+}
+
+/// What a listener with a door at their back hears ring: the gun's place, which
+/// they are in, and the one behind the door, which only what the gun sends in by
+/// it sets ringing.
+struct Threshold {
+    /// How much of the energy of a shot at the listener's that one gets, and how
+    /// much farther it has come, m.
+    let_in: f32,
+    farther: f32,
+    /// How much of what rings around the listener is from there, by the bins of
+    /// [`room::Room::comes`].
+    there: [f32; room::BINS + 1],
+}
+
+impl Threshold {
+    fn of(shot: &Shot, listener: &Listener, site: &Site, between: &Between) -> Option<Self> {
+        let Between::Behind {
+            at,
+            wide,
+            tall,
+            leads,
+        } = *between
+        else {
+            return None;
+        };
+        let to = sub(at, shot.muzzle);
+        let area = wide * high(tall);
+        let lean = shot.round.directivity.towards(dot(unit(to), shot.aim));
+        let past = dot(sub(listener.position, at), leads);
+        let towards = |shares: [f32; 6], sign: f32| -> f32 {
+            (room::AXES.iter().zip(shares))
+                .map(|(way, share)| share * (sign * dot(*way, leads)).max(0.0).powi(2))
+                .sum()
+        };
+        Some(Self {
+            let_in: (lean.powi(2) * taken_up(area, length(to)) / leads_in(area, past)).min(1.0),
+            farther: length(to).min(length(sub(listener.position, shot.muzzle))),
+            there: site.room.comes.map(|shares| {
+                /// What comes from the sides, as off the posts, tells nothing: then
+                /// it is as with the last of it.
+                const AS_THE_LAST: f32 = 0.3;
+                let last = site.room.comes[room::BINS];
+                let all = |sign: f32| towards(shares, sign) + AS_THE_LAST * towards(last, sign);
+                // What comes from before the door is in part what came out by it.
+                let (out, into) = (all(-1.0), all(1.0));
+                out.powi(2) / (out.powi(2) + into.powi(2)).max(f32::MIN_POSITIVE)
+            }),
+        })
+    }
+
+    fn late(&self) -> f32 {
+        self.there[room::BINS]
+    }
+
+    /// The energy `after` a shot, against by one beside the listener that sounded
+    /// alike all round, where that would be `near` of what is heard by one in
+    /// their place.
+    fn rings(&self, near: f32, after: f32) -> f32 {
+        let bin = (after / room::BIN) as usize;
+        let part = self.there[bin.min(room::BINS)];
+        (1.0 - part) * near + part * self.let_in
+    }
+}
+
+/// Which part of all directions leads into the place behind a door of `area`
+/// square metres from `past` metres behind it, or from before it.
+fn leads_in(area: f32, past: f32) -> f32 {
+    let door = taken_up(area, past.abs());
+    if past > 0.0 { 1.0 - door } else { door }
+}
+
 #[derive(PartialEq)]
 enum Side {
     Either,
@@ -924,6 +1019,22 @@ impl WayIn {
                 at,
                 wide,
                 tall,
+                leads: level(sub(listener, gun)),
+                gun,
+                listener,
+                side: Side::Either,
+            }),
+            Between::Behind {
+                at,
+                wide,
+                tall,
+                leads,
+            } => Self::Through(Door {
+                same: 0.0,
+                at,
+                wide,
+                tall,
+                leads,
                 gun,
                 listener,
                 side: Side::Either,
@@ -941,15 +1052,17 @@ impl WayIn {
                 at,
                 wide,
                 tall,
+                leads: through,
                 gun,
                 listener,
                 ref side,
                 same,
             }) => {
-                let [x, y, _] = sub(listener, gun);
-                let through = unit([x, y, 0.0]);
                 let past = |p: Vec3| dot(sub(p, at), through);
                 let is_past = past(point) > 0.0;
+                if !is_past && past(listener) <= 0.0 {
+                    return 1.0;
+                }
                 if *side == (if is_past { Side::Gun } else { Side::Listener }) {
                     return 0.0;
                 }
@@ -1278,8 +1391,8 @@ fn reverberant(
         let way = unit(sub(at, shot.muzzle));
         shot.round.directivity.towards(dot(way, shot.aim)).powi(2)
     };
-    let (at, wide, high, same, walls) = match *between {
-        Between::Nothing | Between::Edges(_) => {
+    let (at, wide, high, same, walls, ours) = match *between {
+        Between::Nothing | Between::Edges(_) | Between::Behind { .. } => {
             return Fed {
                 gains: [1.0; 3],
                 since: shot.at,
@@ -1291,7 +1404,12 @@ fn reverberant(
             wide,
             tall,
             shared,
-        } => (at, wide, high(tall), together(shared), [0.0; 3]),
+        } => {
+            let high = high(tall);
+            let past = length(sub(listener.position, at));
+            let ours = leads_in(wide * high, past);
+            (at, wide, high, together(shared), [0.0; 3], ours)
+        }
         Between::Wall {
             other: _,
             around,
@@ -1312,6 +1430,7 @@ fn reverberant(
                 HIGH,
                 together(shared),
                 through(material, thickness).map(|kept| onto * kept * kept),
+                1.0,
             )
         }
     };
@@ -1320,7 +1439,7 @@ fn reverberant(
     // From close by what is let in goes all ways past the edges, not to the very
     // middle: that may be right at the muzzle.
     let past = along(at, unit(over), 0.5 * wide);
-    let let_in = towards(past) * taken_up(wide * high, outside);
+    let let_in = towards(past) * taken_up(wide * high, outside) / ours;
     let apart = outside * (1.0 - same);
     Fed {
         gains: std::array::from_fn(|b| {
@@ -1534,7 +1653,7 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
         })
     };
     let (around, shared, thickness, material) = match *between {
-        Between::Nothing | Between::Edges(_) => return None,
+        Between::Nothing | Between::Edges(_) | Between::Behind { .. } => return None,
         Between::Opening {
             at,
             wide,
@@ -2235,6 +2354,72 @@ mod tests {
         assert!(apart.abs() < 1.5, "{apart} dB");
     }
 
+    /// Whoever stands in the door of a hall hears it ring as much on either side
+    /// of the sill: with what a shot outside sends in, not with all of it.
+    #[test]
+    fn a_hall_behind_the_listener_rings_as_one_they_are_in() {
+        let round = round(Muzzle::FlashHider);
+        let mut around = boxed(
+            [0.0; 3],
+            [6.0, 6.0, 40.0, 11.0, 1.5, 1.6].map(Some),
+            Material::Concrete,
+            Material::Concrete,
+        );
+        for (i, hit) in around.hits.iter_mut().enumerate() {
+            let is_floor = hit.is_some_and(|hit| hit.normal[2] > 0.5);
+            if direction(i)[1] > 0.0 && !is_floor {
+                *hit = None;
+            }
+        }
+        let hall = Site::new(around);
+        let shot = shot(&round, [0.0, 3.5, 0.0], [0.0, 1.0, 0.0], true);
+        // The blast's is the first that the place's lines are sent.
+        let late = |between| {
+            let sent = voices(&shot, &hall, &between).into_iter();
+            let mut rings = sent.filter_map(|voice| match voice.into {
+                Destination::Place(gains) => Some(gains),
+                _ => None,
+            });
+            20.0 * rings.next().unwrap()[1].log10()
+        };
+        let (wide, tall) = (1.2, [None; 2]);
+        let within = late(Between::Opening {
+            at: [0.0, 0.05, 0.0],
+            wide,
+            tall,
+            shared: 0.05,
+        });
+        let before = late(Between::Behind {
+            at: [0.0, -0.05, 0.0],
+            wide,
+            tall,
+            leads: [0.0, -1.0, 0.0],
+        });
+        let whole = late(Between::Nothing);
+        assert!((before - within).abs() < 3.0, "{within} {before}");
+        assert!(before < whole - 10.0, "{before} {whole}");
+    }
+
+    #[test]
+    fn a_door_behind_the_listener_hides_the_place_behind_it_from_the_gun() {
+        let (gun, listener) = ([0.0, 4.0, 0.0], [0.0; 3]);
+        let door = Between::Behind {
+            at: [0.0, -0.5, 0.0],
+            wide: 1.0,
+            tall: [None; 2],
+            leads: [0.0, -1.0, 0.0],
+        };
+        let way_in = WayIn::of(gun, listener, &door);
+        for (point, free) in [
+            ([5.0, 2.0, 0.0], true),
+            ([-8.0, 0.0, 0.0], true),
+            ([0.0, -9.0, 0.0], true),
+            ([4.0, -4.0, 0.0], false),
+        ] {
+            assert_eq!(way_in.by(point), f32::from(u8::from(free)), "{point:?}");
+        }
+    }
+
     #[test]
     fn an_opening_lets_in_what_goes_through_it() {
         let (gun, listener) = ([0.0, 10.0, 0.0], [0.0; 3]);
@@ -2583,6 +2768,7 @@ mod tests {
                 at: [0.0, -4.0, 0.0],
                 wide: 1.2,
                 tall: [Some(1.6), Some(0.6)],
+                leads: [0.0, 1.0, 0.0],
                 gun,
                 listener: [0.0; 3],
                 side: Side::Either,
