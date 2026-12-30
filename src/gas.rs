@@ -265,7 +265,8 @@ impl Mesh {
             let step = can.length / cells as f64;
             let spacing = (can.length - can.blast_chamber) / can.baffles as f64;
             let rough = BAFFLE_FRICTION * (1.0 / can.diameter + 0.5 / spacing);
-            let baffle_after = |x: f64| ((x - can.blast_chamber) / spacing + 1e-6).floor();
+            let baffle_after =
+                |x: f64| ((x - can.blast_chamber) / spacing + 1e-6).floor().max(-1.0);
             let mut entered_by = mesh.muzzle;
             for i in 0..cells {
                 let end = step * (i + 1) as f64;
