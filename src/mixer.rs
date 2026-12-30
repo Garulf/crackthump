@@ -407,6 +407,13 @@ impl Default for Mixer {
 
 impl Mixer {
     pub fn new() -> Self {
+        // Else the first voice makes them while the output waits.
+        for table in [&HALVED, &WHOLE] {
+            LazyLock::force(table);
+        }
+        for crossover in [&OURS, &FINE] {
+            LazyLock::force(crossover);
+        }
         Self {
             now: 0,
             crossover: Crossover::at(f64::from(OUTPUT_RATE)),

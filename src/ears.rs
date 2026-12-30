@@ -100,12 +100,16 @@ impl Ears {
 
     pub fn hear(&mut self, block: &mut [[f32; 2]]) {
         const EVERY: usize = 8;
+        /// Added so that in silence the energy does not shrink to where sums
+        /// take the processor a hundred times as long, Pa^2.
+        const NEXT_TO_NOTHING: f32 = 1e-20;
         let forget = self.pace / (Self::INTEGRATION * RATE);
         let release = (self.pace / (Self::RELEASE * RATE)).exp();
         let recover = self.pace * Self::RECOVERY_DB_PER_S * EVERY as f32 / RATE;
         for (i, frame) in block.iter_mut().enumerate() {
-            self.energy +=
-                forget * (0.5 * (frame[0] * frame[0] + frame[1] * frame[1]) - self.energy);
+            self.energy += forget
+                * (0.5 * (frame[0] * frame[0] + frame[1] * frame[1]) - self.energy)
+                + NEXT_TO_NOTHING;
             if i % EVERY == 0 {
                 let now = 10.0 * (self.energy.max(1e-12) / 4e-10).log10();
                 self.level = now.max(self.level - recover).max(Self::LINEAR_BELOW_DB);
