@@ -854,29 +854,74 @@ fn walls() -> Part {
 const GUN: Vec3 = [1.2, 2.0, 0.2];
 const AIM: Vec3 = [0.0, 1.0, 0.0];
 
-/// What a blast has lost 16 m out, of what it still had at `from` metres, dB per
-/// band: the rays know nothing of its losing strength by being loud.
-fn worn(gun: &Gun, muzzle: Muzzle, from: f64) -> [f64; 3] {
-    const ECHOED: f64 = 16.0;
-    let fired = blast::fire(
-        gun,
-        muzzle,
-        calibrate(gun.cartridge),
-        true,
-        &mut Rng::new(9),
-    );
-    let bands = |metres: f64| -> [f64; 3] {
-        let wave = blast::travel(&fired.wave, 1.0, metres);
-        let level = |i: usize| wave.get(i).map_or(0.0, |x| *x);
-        let frames: Vec<[f32; 2]> = (0..wave.len() / 2 + 4800)
-            .map(|i| [0.5 * (level(2 * i) + level(2 * i + 1)); 2])
-            .collect();
-        in_bands(&frames)
-            .into_iter()
-            .fold([0.0; 3], |sum, e| std::array::from_fn(|b| sum[b] + e[b]))
-    };
-    let (echoed, before) = (bands(ECHOED), bands(from));
-    std::array::from_fn(|b| 10.0 * (echoed[b] / before[b]).log10())
+/// What a blast is 16 m out, where it comes back from what is round it: the rays
+/// know nothing of its losing strength by being loud, nor of how long it lasts.
+struct Worn {
+    /// The part of its energy left, of what it had where it is heard itself.
+    left: [f64; 3],
+    /// How its energy is spread over the bins from its arrival on.
+    lasts: Vec<[f64; 3]>,
+}
+
+impl Worn {
+    fn of(gun: &Gun, muzzle: Muzzle, from: f64) -> Self {
+        const ECHOED: f64 = 16.0;
+        let tuned = calibrate(gun.cartridge);
+        let fired = blast::fire(gun, muzzle, tuned, true, &mut Rng::new(9));
+        let frames = |metres: f64| -> Vec<[f32; 2]> {
+            let wave = blast::travel(&fired.wave, 1.0, metres);
+            let level = |i: usize| wave.get(i).map_or(0.0, |x| *x);
+            (0..wave.len() / 2 + 4800)
+                .map(|i| [0.5 * (level(2 * i) + level(2 * i + 1)); 2])
+                .collect()
+        };
+        let whole = |frames: &[[f32; 2]]| -> [f64; 3] {
+            let bins = in_bands(frames);
+            std::array::from_fn(|b| bins.iter().map(|e| e[b]).sum())
+        };
+        let echoed = frames(ECHOED);
+        let (all, before) = (whole(&echoed), whole(&frames(from)));
+        Self {
+            left: std::array::from_fn(|b| all[b] / before[b]),
+            lasts: lasts(&echoed),
+        }
+    }
+
+    /// What such blasts make of what the rays brought, from the shot itself on,
+    /// which is left out.
+    fn heard(&self, traced: &[[f64; 3]]) -> Vec<[f64; 3]> {
+        const THE_SHOT: usize = 2;
+        let came = |(i, e): (usize, &[f64; 3])| {
+            let left = if i < THE_SHOT { [0.0; 3] } else { self.left };
+            std::array::from_fn(|b| e[b] * left[b])
+        };
+        let came: Vec<[f64; 3]> = traced.iter().enumerate().map(came).collect();
+        lasting(&came, &self.lasts)
+    }
+}
+
+/// How the energy of a wave is spread over the bins, of 1 in all, the first of
+/// `frames` being its first.
+fn lasts(frames: &[[f32; 2]]) -> Vec<[f64; 3]> {
+    const LONG: usize = (0.03 / BIN) as usize;
+    let bins = in_bands(frames);
+    let whole: [f64; 3] = std::array::from_fn(|b| bins.iter().map(|e| e[b]).sum());
+    (bins[..LONG].iter())
+        .map(|e| std::array::from_fn(|b| e[b] / whole[b]))
+        .collect()
+}
+
+/// What waves that last so long make of the energy that `came`.
+fn lasting(came: &[[f64; 3]], lasts: &[[f64; 3]]) -> Vec<[f64; 3]> {
+    let mut heard = vec![[0.0; 3]; came.len()];
+    for (i, came) in came.iter().enumerate() {
+        for (sum, part) in heard[i..].iter_mut().zip(lasts) {
+            for b in 0..3 {
+                sum[b] += came[b] * part[b];
+            }
+        }
+    }
+    heard
 }
 
 /// Each with where the gun is, from the listener.
@@ -969,17 +1014,21 @@ fn in_halls(muzzle: Muzzle, range: f32, heading: &'static str, source: &'static 
     let rounds: [Round; 6] =
         std::array::from_fn(|_| Round::bake(&gun, muzzle, tuned, true, &mut rng));
     let lean = Directivity::new(muzzle);
-    let flight = (range > 0.0).then(|| flight(&gun, muzzle));
+    let flight = (range > 0.0).then(|| Flight::of(&gun, muzzle));
     let mut checks = vec![];
     let heard: Vec<_> = std::thread::scope(|scope| {
         let running = halls().map(|(hall, at)| {
-            let (gun, rounds, lean) = (&gun, &rounds, &lean);
+            let (gun, rounds, lean, flight) = (&gun, &rounds, &lean, &flight);
             scope.spawn(move || {
-                let mut traced = exact::traced(&hall, at, AIM, lean);
-                if let Some((velocity, share)) = flight {
+                let start = (exact::metres(at) / air::SOUND_SPEED / BIN) as usize;
+                let worn = Worn::of(gun, muzzle, exact::metres(at));
+                let mut traced = worn.heard(&exact::traced(&hall, at, AIM, lean)[start..]);
+                if let Some(flight) = flight {
+                    let (velocity, share) = (flight.velocity, flight.share);
                     let bullet = exact::traced_bullet(&hall, at, AIM, velocity, share);
+                    let bullet = lasting(&bullet[start..], &flight.lasts);
                     for (sum, bullet) in traced.iter_mut().zip(bullet) {
-                        *sum = std::array::from_fn(|b| sum[b] + bullet[b]);
+                        *sum = std::array::from_fn(|b| sum[b] + bullet[b] * worn.left[b]);
                     }
                 }
                 let around = boxed([0.0; 3], hall.walls, hall.material, hall.floor);
@@ -1005,11 +1054,8 @@ fn in_halls(muzzle: Muzzle, range: f32, heading: &'static str, source: &'static 
     for (hall, at, ours, traced) in heard {
         let ahead = lean.towards(-at[1] / exact::metres(at) as f32);
         let direct = (f64::from(ahead) / exact::metres(at)).powi(2);
-        let worn = worn(&gun, muzzle, exact::metres(at)).map(|db| 10f64.powf(db / 10.0));
-        let start = (exact::metres(at) / air::SOUND_SPEED / BIN) as usize;
-        let reference: Vec<[f64; 3]> = traced[start..]
-            .iter()
-            .map(|e| std::array::from_fn(|b| e[b] * worn[b] / direct))
+        let reference: Vec<[f64; 3]> = (traced.into_iter())
+            .map(|e| e.map(|e| e / direct))
             .collect();
         for (b, band) in ["bass", "middle", "treble"].into_iter().enumerate() {
             for (from, to) in [(0.012, 0.05), (0.05, 0.15), (0.15, 0.4)] {
@@ -1044,30 +1090,43 @@ fn in_halls(muzzle: Muzzle, range: f32, heading: &'static str, source: &'static 
     }
 }
 
-/// How fast the bullet is, and what a metre of its flight puts into a place
-/// against the blast.
-fn flight(gun: &Gun, muzzle: Muzzle) -> (f64, [f64; 3]) {
-    const ASIDE: f64 = 4.0;
-    let mut rng = Rng::new(1);
-    let fired = blast::fire(gun, muzzle, calibrate(gun.cartridge), true, &mut rng);
-    let crack = shockwave::crack(gun.cartridge, fired.velocity, ASIDE, ASIDE, 500.0).unwrap();
-    // Through a cylinder round a metre of the way, against through a ball.
-    let outwards = (1.0 - (air::SOUND_SPEED / fired.velocity).powi(2)).sqrt();
-    let counts = 2.0 * ASIDE * outwards / 4.0;
-    let energy = |wave: &[f32]| -> [f64; 3] {
-        let frames: Vec<[f32; 2]> = (wave.chunks(2))
-            .map(|pair| [pair.iter().sum::<f32>() / 2.0; 2])
-            .chain([[0.0; 2]; 4800])
-            .collect();
-        let bands = in_bands(&frames);
-        std::array::from_fn(|b| bands.iter().map(|e| e[b]).sum())
-    };
-    let bullet = energy(&crack.wave());
-    let blast = energy(&blast::travel(&fired.wave, 1.0, 16.0));
-    (
-        fired.velocity,
-        std::array::from_fn(|b| counts * bullet[b] / blast[b]),
-    )
+/// What the bullet does on its way.
+struct Flight {
+    velocity: f64,
+    /// What a metre of it puts into a place against the blast, and how that is
+    /// spread over the bins.
+    share: [f64; 3],
+    lasts: Vec<[f64; 3]>,
+}
+
+impl Flight {
+    fn of(gun: &Gun, muzzle: Muzzle) -> Self {
+        const ASIDE: f64 = 4.0;
+        let mut rng = Rng::new(1);
+        let fired = blast::fire(gun, muzzle, calibrate(gun.cartridge), true, &mut rng);
+        let crack = shockwave::crack(gun.cartridge, fired.velocity, ASIDE, ASIDE, 500.0).unwrap();
+        // Through a cylinder round a metre of the way, against through a ball.
+        let outwards = (1.0 - (air::SOUND_SPEED / fired.velocity).powi(2)).sqrt();
+        let counts = 2.0 * ASIDE * outwards / 4.0;
+        let frames = |wave: &[f32]| -> Vec<[f32; 2]> {
+            (wave.chunks(2))
+                .map(|pair| [pair.iter().sum::<f32>() / 2.0; 2])
+                .chain([[0.0; 2]; 4800])
+                .collect()
+        };
+        let energy = |frames: &[[f32; 2]]| -> [f64; 3] {
+            let bands = in_bands(frames);
+            std::array::from_fn(|b| bands.iter().map(|e| e[b]).sum())
+        };
+        let crack = frames(&crack.wave());
+        let bullet = energy(&crack);
+        let blast = energy(&frames(&blast::travel(&fired.wave, 1.0, 16.0)));
+        Self {
+            velocity: fired.velocity,
+            share: std::array::from_fn(|b| counts * bullet[b] / blast[b]),
+            lasts: lasts(&crack),
+        }
+    }
 }
 
 /// What comes back to a shooter on their way along a street, step by step: how
@@ -1086,7 +1145,7 @@ fn through_a_town() -> Part {
     let metres = exact::metres(MUZZLE);
     let ahead = lean.towards(-MUZZLE[1] / metres as f32);
     let direct = (f64::from(ahead) / metres).powi(2);
-    let worn = worn(&gun, Muzzle::Bare, metres).map(|db| 10f64.powf(db / 10.0));
+    let worn = Worn::of(&gun, Muzzle::Bare, metres);
     let town = Town::new();
     let ears: Vec<Vec3> = Town::walk().collect();
     let level = |bins: &[[f64; 3]], b: usize, (from, to): (f64, f64)| {
@@ -1100,12 +1159,12 @@ fn through_a_town() -> Part {
             .map(|r| played(&site, MUZZLE, &gun, r, 0.0));
         let traced = town.traced(*ear, MUZZLE, AIM, &lean);
         let start = (metres / air::SOUND_SPEED / BIN) as usize;
+        let truly: Vec<[f64; 3]> = (worn.heard(&traced[start..]).into_iter())
+            .map(|e| e.map(|e| e / direct))
+            .collect();
         std::array::from_fn(|b| {
             WINDOWS.map(|window| {
                 let ours = ours.iter().map(|o| level(o, b, window)).sum::<f64>();
-                let truly: Vec<_> = (traced[start..].iter())
-                    .map(|e| e.map(|e| e * worn[b] / direct))
-                    .collect();
                 [ours / rounds.len() as f64, level(&truly, b, window)]
             })
         })
@@ -1152,7 +1211,7 @@ fn through_a_town() -> Part {
     }
     Part {
         heading: "What comes back along a street with gaps, dB against the shot",
-        source: "exact: 60,000 rays traced through the same street from each step".into(),
+        source: "exact: 300,000 rays traced through the same street from each step".into(),
         checks,
     }
 }
@@ -1175,7 +1234,7 @@ fn out_of_a_door() -> Part {
         )
     });
     let lean = Directivity::new(Muzzle::Bare);
-    let worn = worn(&gun, Muzzle::Bare, YARDSTICK.into());
+    let worn = Worn::of(&gun, Muzzle::Bare, YARDSTICK.into());
     let cases = [
         (
             "office, 6 m from the door",
@@ -1245,7 +1304,7 @@ fn out_of_a_door() -> Part {
         let running = cases.map(|(name, off, wide, walls, material)| {
             // Aside of the door, or straight before it and in sight.
             let aside = if name.contains("in sight") { 0.0 } else { 3.0 };
-            let (gun, rounds, lean) = (&gun, &rounds, &lean);
+            let (gun, rounds, lean, worn) = (&gun, &rounds, &lean, &worn);
             scope.spawn(move || {
                 let hall = Hall {
                     name,
@@ -1290,7 +1349,7 @@ fn in_by_a_door() -> Part {
         Round::bake(&gun, Muzzle::Bare, tuned, true, &mut rng)
     });
     let lean = Directivity::new(Muzzle::Bare);
-    let worn = worn(&gun, Muzzle::Bare, YARDSTICK.into());
+    let worn = Worn::of(&gun, Muzzle::Bare, YARDSTICK.into());
     let office = [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some);
     let hall = [9.0, 11.0, 14.0, 6.0, 4.0, 1.6].map(Some);
     let away = [0.0, -1.0, 0.0];
@@ -1353,7 +1412,7 @@ fn in_by_a_door() -> Part {
     ];
     let checks = std::thread::scope(|scope| {
         let running = cases.map(|(name, walls, material, wide, off, aside, aim)| {
-            let (gun, rounds, lean) = (&gun, &rounds, &lean);
+            let (gun, rounds, lean, worn) = (&gun, &rounds, &lean, &worn);
             scope.spawn(move || {
                 let hall = Hall {
                     name,
@@ -1399,10 +1458,11 @@ fn compared_outside(
     hall: &Hall,
     ours: &[[f64; 3]],
     traced: &[[f64; 3]],
-    worn: [f64; 3],
+    worn: &Worn,
 ) -> Vec<Check> {
     /// dB below all of it.
     const FAINT: f64 = 15.0;
+    let traced = &worn.heard(traced)[..];
     let whole = |b: usize| 10.0 * traced.iter().map(|e| e[b]).sum::<f64>().log10();
     let mut checks = vec![];
     for (b, band) in ["bass", "middle", "treble"].into_iter().enumerate() {
@@ -1426,7 +1486,7 @@ fn compared_outside(
                     to * 1e3
                 ),
                 ours: level(ours),
-                reference: level(traced) + worn[b],
+                reference: level(traced),
                 within: Within::By(4.0),
             });
         }
@@ -1655,7 +1715,7 @@ fn played(site: &Site, at: Vec3, gun: &Gun, round: &Round, range: f32) -> Vec<[f
     let direct: [f64; 3] =
         std::array::from_fn(|b| direct.iter().map(|e| e[b]).sum::<f64>() * all_round[b]);
     let start = (exact::metres(at) / air::SOUND_SPEED / BIN) as usize;
-    bands(&voices)[start..]
+    bands(&voices[1..])[start..]
         .iter()
         .map(|e| std::array::from_fn(|b| e[b] / direct[b]))
         .collect()

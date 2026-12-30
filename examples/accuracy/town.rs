@@ -103,7 +103,7 @@ impl Town {
     /// Few rays that a far wall scatters would find the ears by themselves:
     /// from there the share that goes to them is counted instead.
     pub fn traced(&self, ear: Vec3, gun: Vec3, aim: Vec3, lean: &Directivity) -> Vec<[f64; 3]> {
-        const RAYS: usize = 60_000;
+        const RAYS: usize = 300_000;
         const LONGEST: f32 = 200.0;
         let mut rng = Rng::new(5);
         let mut heard = Heard::default();
