@@ -506,16 +506,13 @@ impl Site {
         let opposite = upright()
             .filter(|p| dot(p.normal, wall.normal) < -0.5)
             .min_by(|a, b| behind(a).total_cmp(&behind(b)));
-        let clear = self.around.clear(wall.normal);
-        let nearest = opposite.map_or(clear, |p| clear.min(behind(p)));
         let depth = dot(wall.normal, sub(from, gate));
-        let returns = (nearest < crate::acoustics::REACH)
-            .then(|| (2.0 * nearest + depth) / air::SOUND_SPEED as f32);
+        let returns = |p| (2.0 * behind(p) + depth) / air::SOUND_SPEED as f32;
         Some(Front {
             wall,
             opposite,
             depth,
-            returns: returns.unwrap_or(f32::INFINITY),
+            returns: opposite.map_or(f32::INFINITY, returns),
         })
     }
 
@@ -1161,6 +1158,7 @@ fn reverberant(
     /// between.
     const SAME: f32 = 0.5;
     let whole = direct.distance / air::SOUND_SPEED as f32;
+    let over = sub(listener.position, shot.muzzle);
     let towards = |at: Vec3| {
         let way = unit(sub(at, shot.muzzle));
         shot.round.directivity.towards(dot(way, shot.aim)).powi(2)
@@ -1199,7 +1197,10 @@ fn reverberant(
     };
     let outside = length(sub(at, shot.muzzle)).min(direct.distance);
     let air = air::transmission(f64::from(outside));
-    let let_in = towards(at) * taken_up(wide * high, outside);
+    // From close by what is let in goes all ways past the edges, not to the very
+    // middle: that may be right at the muzzle.
+    let past = along(at, unit(over), 0.5 * wide);
+    let let_in = towards(past) * taken_up(wide * high, outside);
     let apart = outside * (1.0 - same);
     Fed {
         gains: std::array::from_fn(|b| {
@@ -2337,6 +2338,68 @@ mod tests {
         assert!((0.12..0.18).contains(&near), "{near}");
         assert!(far > 3.0 * near, "{near} {far}");
         assert!(aside < 0.01, "{aside}");
+    }
+
+    #[test]
+    fn a_corridor_open_behind_is_so_whichever_way_it_runs() {
+        for degrees in [0.0f32, 5.0, 11.0, 22.5] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let turned = |[x, y, z]: Vec3| [x * cos - y * sin, x * sin + y * cos, z];
+            let back = |[x, y, z]: Vec3| [x * cos + y * sin, y * cos - x * sin, z];
+            let walls = [
+                ([1.0, 0.0, 0.0], 2.0),
+                ([-1.0, 0.0, 0.0], 2.0),
+                ([0.0, -1.0, 0.0], 10.0),
+                ([0.0, 0.0, 1.0], 1.4),
+                ([0.0, 0.0, -1.0], 1.6),
+            ];
+            let hits = std::array::from_fn(|i| {
+                let way = back(direction(i));
+                let met = |(out, off): (Vec3, f32)| Some((off / dot(way, out), out));
+                let (distance, out) = (walls.into_iter().filter_map(met))
+                    .filter(|(distance, _)| (0.0..300.0).contains(distance))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))?;
+                Some(crate::acoustics::Hit {
+                    distance,
+                    point: along([0.0; 3], direction(i), distance),
+                    normal: turned(out.map(|x| -x)),
+                    material: Material::Concrete,
+                })
+            });
+            let site = Site::new(crate::acoustics::Surroundings { hits });
+            let front = site.front(turned([0.0, -10.0, 0.0]), [0.0; 3]).unwrap();
+            assert_eq!(front.returns, f32::INFINITY, "{degrees} degrees");
+        }
+    }
+
+    #[test]
+    fn a_muzzle_right_in_a_doorway_is_let_in_as_one_before_it() {
+        let round = round(Muzzle::Bare);
+        let hall = field();
+        let at = [0.0, 8.0, 0.0];
+        let door = Between::Opening {
+            at,
+            wide: 0.6,
+            tall: [Some(1.0), Some(1.0)],
+            shared: 0.0,
+        };
+        let let_in = |before: f32| {
+            let shot = shot(
+                &round,
+                along(at, [0.0, 1.0, 0.0], before),
+                [0.0, 1.0, 0.0],
+                false,
+            );
+            let direct = &ways(&shot, &listener(), &door)[0];
+            reverberant(&shot, &listener(), direct, &hall, &door).gains[1]
+        };
+        let steps = [0.0, 1e-4, 0.1, 0.25].map(let_in);
+        for pair in steps.windows(2) {
+            assert!(
+                (20.0 * (pair[1] / pair[0]).log10()).abs() < 3.0,
+                "{steps:?}"
+            );
+        }
     }
 
     #[test]
