@@ -90,9 +90,11 @@ fn add_turbulence(wave: &mut [f32], jets: &[Jet], rng: &mut Rng) {
     };
     let (mut smooth, mut slow) = (0.0f32, 0.0f32);
     let (mut falls, mut rises, mut density) = (0.0f32, 0.0f32, 0.0f32);
+    let mut flowed = false;
     for (i, jet) in jets.iter().enumerate() {
         let Jet { power, peak_hz } = *jet;
-        if i % 16 == 0 {
+        let flows = peak_hz > 0.0;
+        if flows && (i % 16 == 0 || !flowed) {
             let (low, high) = (RISES_AT * peak_hz, FALLS_AT * peak_hz);
             (rises, falls) = (pole(low), pole(high));
             // The spectrum's width, Hz, against the white noise's, whose
@@ -100,6 +102,7 @@ fn add_turbulence(wave: &mut [f32], jets: &[Jet], rng: &mut Rng) {
             let width = 0.5 * std::f32::consts::PI * high * high / (low + high);
             density = 3.0 * 0.5 * RATE / width.max(1.0);
         }
+        flowed = flows;
         let step = falls * (rng.signed() - smooth);
         let passed = smooth + step;
         smooth = passed + step;
@@ -188,10 +191,11 @@ pub fn travel(wave: &[f32], from: f64, to: f64) -> Vec<f32> {
     let peak = wave.iter().fold(0.0f32, |m, p| m.max(p.abs()));
     let advance =
         air::NONLINEARITY * (to / from).max(1.0).ln() / (air::DENSITY * air::SOUND_SPEED.powi(3));
-    let reach = (advance * f64::from(peak) * RATE).ceil() as usize + 1;
-    if advance * f64::from(peak) * RATE < 0.25 {
+    let farthest = advance * f64::from(peak) * RATE;
+    if farthest < 0.01 {
         return wave.to_vec();
     }
+    let reach = farthest.ceil() as isize + 1;
     let mut sum = 0.0f64;
     let potential: Vec<f64> = std::iter::once(0.0)
         .chain(wave.iter().map(|p| {
@@ -209,14 +213,18 @@ pub fn travel(wave: &[f32], from: f64, to: f64) -> Vec<f32> {
     };
     let cost = 1.0 / (2.0 * advance * RATE * RATE);
     let evolved = |t: isize| {
-        let r = reach as isize;
-        (-r..=r)
-            .map(|d| at(t + d) - cost * (d * d) as f64)
+        (-reach..reach)
+            .map(|d| {
+                // The pressure is even from sample to sample, so the best path
+                // out of there is known.
+                let (here, next) = (at(t + d), at(t + d + 1));
+                let away = ((next - here) / (2.0 * cost)).clamp(d as f64, (d + 1) as f64);
+                here + (next - here) * (away - d as f64) - cost * away * away
+            })
             .fold(f64::MIN, f64::max)
     };
-    let lead = reach as isize;
-    let mut before = evolved(-lead);
-    (-lead + 1..=wave.len() as isize)
+    let mut before = evolved(-reach);
+    (-reach + 1..=wave.len() as isize)
         .map(|t| {
             let now = evolved(t);
             let p = (now - before) * RATE;
@@ -251,6 +259,46 @@ mod tests {
         );
         let area = |w: &[f32]| w.iter().sum::<f32>();
         assert!((area(&aged) / area(&wave) - 1.0).abs() < 0.01);
+    }
+
+    /// A quiet wave runs ahead by less than a sample, and does so all the same.
+    #[test]
+    fn a_quiet_wave_ages_too() {
+        let mut wave = vec![0.0f32; 20];
+        wave.extend([200.0; 200]);
+        let aged = travel(&wave, 0.4, 1.0);
+        let area = |w: &[f32]| f64::from(w.iter().sum::<f32>()) / 200.0;
+        let lead = aged.len() - wave.len();
+        // At a shock the front runs at half the speed that the pressure behind
+        // it does; what is behind it arrives earlier by the whole of it.
+        let ran = area(&aged[..lead + 120]) - area(&wave[..120]);
+        let a = air::NONLINEARITY * 2.5f64.ln() / (air::DENSITY * air::SOUND_SPEED.powi(3));
+        let due = 0.5 * a * 200.0 * RATE;
+        assert!((ran / due - 1.0).abs() < 0.02, "{ran} against {due}");
+    }
+
+    #[test]
+    fn a_jet_starts_again_without_a_click() {
+        let flow = |on: std::ops::Range<usize>, i: usize| Jet {
+            power: if on.contains(&i) { 1.0 } else { 0.0 },
+            peak_hz: if on.contains(&i) { 4000.0 } else { 0.0 },
+        };
+        let jets: Vec<Jet> = (0..8000)
+            .map(|i| {
+                if i < 4000 {
+                    flow(0..1000, i)
+                } else {
+                    flow(5003..8000, i)
+                }
+            })
+            .collect();
+        let mut wave = vec![0.0f32; 9000];
+        add_turbulence(&mut wave, &jets, &mut Rng::new(2));
+        let loudest = |part: &[f32]| part.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let delay = (gas::PROBE * gas::RATE / air::SOUND_SPEED) as usize;
+        let start = loudest(&wave[delay + 5003..delay + 5040]);
+        let later = loudest(&wave[delay + 5100..delay + 8000]);
+        assert!(start < 1.2 * later, "{start} against {later}");
     }
 
     /// 5.56 rifles measure 15 to 22 dB louder ahead than behind at the peak.
