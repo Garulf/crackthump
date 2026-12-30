@@ -1688,6 +1688,7 @@ fn by_the_door(door: &Door, gun: Vec3, listener: Vec3) -> Between {
     } else {
         Between::Wall {
             other: None,
+            beyond: None,
             around: Some(jamb((by - middle[0]).signum())),
             shared,
             thickness: 0.3,

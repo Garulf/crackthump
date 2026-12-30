@@ -44,6 +44,7 @@ fn a_firefight() {
     let hidden = Between::Wall {
         around: Some([4.0, 48.0, 0.0]),
         other: None,
+        beyond: None,
         shared: 0.05,
         thickness: 0.2,
         material: Material::Brick,

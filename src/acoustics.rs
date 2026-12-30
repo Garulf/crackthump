@@ -183,7 +183,7 @@ pub enum Between {
     Nothing,
     /// Nothing, but something stands close beside: the edges next to the line of
     /// sight.
-    Edges([Option<Vec3>; 2]),
+    Edges([Option<Vec3>; 4]),
     /// Nothing, but the gun is in another place, seen through a door or gate.
     Opening {
         /// Its middle, at the height of the line of sight.
@@ -198,6 +198,8 @@ pub enum Between {
         around: Option<Vec3>,
         /// The way round the other side.
         other: Option<Vec3>,
+        /// The far edge of the gap that the way round goes by, if that is narrow.
+        beyond: Option<Vec3>,
         /// The share of the gun's directions that lead to something the
         /// listener sees, by a room in between if need be: what of its sound
         /// gets to the room they are in.
@@ -389,12 +391,18 @@ fn by_an_edge(gun: Vec3, edge: Vec3, listener: Vec3, in_sight: bool) -> [f32; 3]
     let straight = length(sub(listener, gun)).min(over);
     let mirrored = (before - after).abs();
     air::BANDS_HZ.map(|hz| {
-        let bent = |unhindered: f32, sign: f32| {
+        let bent = |unhindered: f32| {
             straight
                 * (2.0 / (over * (over + unhindered))).sqrt()
-                * past_an_edge(sign * cut_by(over - unhindered, hz))
+                * past_an_edge(cut_by(over - unhindered, hz))
         };
-        bent(straight, if in_sight { -1.0 } else { 1.0 }) + bent(mirrored, 1.0)
+        // What comes straight is as strong however far off the edge is.
+        let direct = if in_sight {
+            past_an_edge(-cut_by(over - straight, hz))
+        } else {
+            bent(straight)
+        };
+        direct + bent(mirrored)
     })
 }
 
