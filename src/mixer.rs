@@ -2374,6 +2374,8 @@ mod tests {
             let (played, wave) = (render(Mixer::new()), render(Mixer::microphone()));
             let start = 4_800 + (470.0 / pace) as usize;
             let long = (200.0 / pace) as usize;
+            let mut bass = crate::ears::Bass::default();
+            let wave: Vec<f32> = wave.iter().map(|x| bass.with([*x; 2])[0]).collect();
             let wave = &wave[start..start + long];
             let played = &played[start + crate::ears::DELAY..][..long];
             let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();

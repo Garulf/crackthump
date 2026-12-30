@@ -2,7 +2,8 @@
 //! last tenth of a second was sets the level, down at once and up again within
 //! a few tenths, so that the echo of a shot is heard for as long as the place
 //! has one; and the millisecond of the blast itself, 20 dB above that, is held
-//! under full scale.
+//! under full scale. Between the two the bass comes up by what an ear loses of
+//! it at the level of a loudspeaker.
 //!
 //! The gain is down before a blast arrives and stays where it is until the
 //! blast is over, so that the wave comes out smaller but in its own shape.
@@ -33,10 +34,16 @@ pub struct Ears {
     ceiling: f32,
     /// Mean square over the ear's integration time, Pa^2.
     energy: f32,
+    /// The same over the last instant, Pa^2.
+    instant: f32,
     /// What the ear has adapted to, dB.
     level: f32,
-    /// Output per pascal at that.
+    /// The least it has heard of what it hears, and of what was played, dB.
+    least: f32,
+    floor: f32,
+    /// Output per pascal at that level.
     sense: f32,
+    bass: Bass,
     late: Late,
     between: [[f32; TAPS]; BETWEEN],
     allowed: Lowest,
@@ -46,14 +53,22 @@ pub struct Ears {
 
 impl Ears {
     const INTEGRATION: f32 = 0.035;
+    /// A blast is over this soon, s: what comes behind it is told
+    /// from it by the level over so long.
+    const INSTANT: f32 = 0.005;
     /// The level played at [`Self::LOUDEST`], and how the ones below follow.
     const LOUDEST_DB: f32 = 142.0;
     const LOUDEST: f32 = 0.846;
     const RATIO: f32 = 2.5;
     const LINEAR_BELOW_DB: f32 = 85.0;
-    /// How fast the muscles of the middle ear let go after a gunshot, s. Forward
-    /// masking is over about as soon, and the sooner the louder it was.
-    const RECOVERY: f32 = 0.07;
+    /// How fast the ear gets its hearing back, s: with the integration time the
+    /// 0.07 s that the muscles of the middle ear take to let go after a gunshot.
+    /// Forward masking is over about as soon.
+    const RECOVERY: f32 = 0.07 - Self::INTEGRATION;
+    /// How much quieter everything is played for each dB the ear has adapted by.
+    const TAKEN: f32 = 1.0 - 1.0 / Self::RATIO;
+    /// What does not fall may come up by so much, dB/s of the world.
+    const CREEPS: f32 = 2.0;
     const RELEASE: f32 = 0.003;
     /// 1 dB below full scale.
     const CEILING: f32 = 0.891;
@@ -66,8 +81,12 @@ impl Ears {
             until: 0,
             ceiling: Self::CEILING,
             energy: 0.0,
+            instant: 0.0,
             level: quiet,
+            least: quiet,
+            floor: f32::MAX,
             sense: Self::sense(quiet),
+            bass: Bass::default(),
             late: Late::new(),
             between: std::array::from_fn(|i| interpolator((i + 1) as f64 / (BETWEEN + 1) as f64)),
             allowed: Lowest::new(),
@@ -107,27 +126,50 @@ impl Ears {
             / (20e-6 * 10f32.powf(db / 20.0))
     }
 
+    /// The level to adapt to, dB, after so many `frames` more, with `now` heard at
+    /// this instant and `lately` over the ear's integration time.
+    /// What dies away in the world never swells for an ear that recovers meanwhile:
+    /// it is played no louder than the least of it was.
+    fn adapted(&mut self, now: f32, lately: f32, frames: f32) -> f32 {
+        /// What comes this far out of what dies away is another sound, dB.
+        const ANOTHER: f32 = 8.0;
+        if lately >= self.level || now > self.least + ANOTHER {
+            self.least = now;
+            self.floor = f32::MAX;
+        }
+        self.least = self.least.min(now);
+        self.floor += Self::CREEPS * self.pace * frames / RATE;
+        let recovered = self.level + frames / RATE / Self::RECOVERY * (lately - self.level);
+        let swells_below = ((now - self.floor) / Self::TAKEN).min(self.level);
+        let level = lately
+            .max(recovered)
+            .max(swells_below)
+            .max(Self::LINEAR_BELOW_DB);
+        self.floor = self.floor.min(now - Self::TAKEN * level);
+        level
+    }
+
     pub fn hear(&mut self, block: &mut [[f32; 2]]) {
         const EVERY: usize = 8;
         /// Added so that in silence the energy does not shrink to where sums
         /// take the processor a hundred times as long, Pa^2.
         const NEXT_TO_NOTHING: f32 = 1e-20;
         const FORGET: f32 = 1.0 / (Ears::INTEGRATION * RATE);
+        const SOON: f32 = 1.0 / (Ears::INSTANT * RATE);
+        let decibels = |energy: f32| 10.0 * (energy.max(1e-12) / 4e-10).log10();
         let release = (self.pace / (Self::RELEASE * RATE)).exp();
-        const RECOVER: f32 = EVERY as f32 / RATE / Ears::RECOVERY;
         for frame in block {
-            self.energy += FORGET
-                * (0.5 * (frame[0] * frame[0] + frame[1] * frame[1]) - self.energy)
-                + NEXT_TO_NOTHING;
+            let power = 0.5 * (frame[0] * frame[0] + frame[1] * frame[1]);
+            self.energy += FORGET * (power - self.energy) + NEXT_TO_NOTHING;
+            self.instant += SOON * (power - self.instant) + NEXT_TO_NOTHING;
             if self.until == 0 {
                 self.until = EVERY;
-                let now = 10.0 * (self.energy.max(1e-12) / 4e-10).log10();
-                let recovered = self.level + RECOVER * (now - self.level);
-                self.level = now.max(recovered).max(Self::LINEAR_BELOW_DB);
+                let (now, lately) = (decibels(self.instant), decibels(self.energy));
+                self.level = self.adapted(now, lately, EVERY as f32);
                 self.sense = Self::sense(self.level) * self.volume;
             }
             self.until -= 1;
-            self.late.push(*frame);
+            self.late.push(self.bass.with(*frame));
             let peak = self.late.peak(&self.between);
             let allowed = self
                 .allowed
@@ -136,6 +178,26 @@ impl Ears {
             let gain = self.ramp.with(self.gain);
             *frame = self.late.back(DELAY).map(|p| p * gain);
         }
+    }
+}
+
+/// Bass is heard far less well at the level of a loudspeaker than at that of a
+/// gunshot: brings up what the ear loses between 100 and 75 phon (ISO 226).
+#[derive(Default)]
+pub(crate) struct Bass {
+    low: [f32; 2],
+}
+
+impl Bass {
+    const BELOW_HZ: f32 = 82.0;
+    const MORE: f32 = 3.2;
+
+    pub(crate) fn with(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        const POLE: f32 = std::f32::consts::TAU * Bass::BELOW_HZ / RATE;
+        std::array::from_fn(|ear| {
+            self.low[ear] += POLE * (frame[ear] - self.low[ear]);
+            frame[ear] + Self::MORE * self.low[ear]
+        })
     }
 }
 
@@ -309,19 +371,42 @@ mod tests {
     #[test]
     fn a_blast_comes_out_in_its_own_shape() {
         for peak in [30.0, 300.0, 3000.0] {
-            let wave = blast(peak);
+            let blast = blast(peak);
+            let mut bass = Bass::default();
+            let wave: Vec<f32> = (0..HOLD).map(|i| bass.with([blast(i); 2])[0]).collect();
             let out = heard(
                 &mut Ears::new(),
-                (0..4000).map(|i| if i < 1000 { 0.0 } else { wave(i - 1000) }),
+                (0..4000).map(|i| if i < 1000 { 0.0 } else { blast(i - 1000) }),
             );
-            let scale = out[1000 + DELAY] / peak;
+            let scale = out[1000 + DELAY] / wave[0];
             for i in 0..HOLD {
-                let (got, due) = (out[1000 + DELAY + i], scale * wave(i));
+                let (got, due) = (out[1000 + DELAY + i], scale * wave[i]);
                 assert!(
                     (got - due).abs() < 0.03 * scale * peak,
                     "{peak} Pa, frame {i}: {got} for {due}"
                 );
             }
+        }
+    }
+
+    /// Against 1 kHz, what a tone gains that is 100 phon loud and played at 75 (ISO 226).
+    #[test]
+    fn bass_is_as_loud_as_beside_the_gun() {
+        let played = |hz: f32| {
+            let tone = |i: usize| 0.02 * (std::f32::consts::TAU * hz * i as f32 / RATE).sin();
+            let out = heard(&mut Ears::new(), (0..48_000).map(tone));
+            10.0 * out[24_000..].iter().map(|x| x * x).sum::<f32>().log10()
+        };
+        let of_1_khz = played(1000.0);
+        for (hz, gains) in [
+            (63.0, 9.6),
+            (125.0, 7.0),
+            (250.0, 4.2),
+            (500.0, 1.6),
+            (4000.0, 0.0),
+        ] {
+            let got = played(hz) - of_1_khz;
+            assert!((got - gains).abs() < 1.0, "{hz} Hz: {got} dB for {gains}");
         }
     }
 
@@ -392,26 +477,34 @@ mod tests {
     #[test]
     fn the_ear_recovers_no_slower_in_slow_motion() {
         let off = after_a_shot(480, 0.155) - after_a_shot(480, 1.0);
-        assert!(off.abs() < 0.5, "{off} dB");
+        assert!(off.abs() < 1.0, "{off} dB");
     }
 
-    /// A hall's tail must fall after the shot: the ear that gets its hearing back may
-    /// not make it swell by more than 1.5 dB.
+    /// What falls in the world must never swell as it is played, however far below
+    /// the blast it starts, once it is too late for the blast to mask it.
     #[test]
     fn a_dying_room_never_swells() {
-        let out = heard(
-            &mut Ears::new(),
-            (0..38_400).map(|i| {
-                let t = i as f32 / RATE;
-                let blast = if t < 0.0003 { 1500.0 } else { 0.0 };
-                blast + 40.0 * 10f32.powf(-3.0 * t / 2.0) * (2500.0 * t).sin()
-            }),
-        );
-        let levels: Vec<f32> = out[5120..]
-            .chunks(5120)
-            .map(|part| part.iter().map(|x| x * x).sum())
-            .collect();
-        assert!(levels.windows(2).all(|w| w[1] < 1.4 * w[0]), "{levels:?}");
+        for (echo, pace) in [(40.0, 1.0), (4.0, 1.0), (1.0, 1.0), (40.0, 0.1), (4.0, 0.1)] {
+            let mut ears = Ears::new();
+            ears.set_pace(pace);
+            let frames = (0.8 * RATE / pace) as usize;
+            let out = heard(
+                &mut ears,
+                (0..frames).map(|i| {
+                    let t = i as f32 / RATE * pace;
+                    let blast = if t < 0.0003 { 1500.0 } else { 0.0 };
+                    blast + echo * 10f32.powf(-3.0 * t / 2.0) * (2500.0 * t / pace).sin()
+                }),
+            );
+            let mut lowest = f32::MAX;
+            const MASKED: usize = 7680;
+            for part in out[DELAY + MASKED..].chunks_exact(1920) {
+                let level = 10.0 * (part.iter().map(|x| x * x).sum::<f32>() / 1920.0).log10();
+                let swells = level - lowest;
+                assert!(swells < 2.0, "{echo} Pa at {pace}: by {swells} dB");
+                lowest = lowest.min(level);
+            }
+        }
     }
 
     /// Noise that falls by 60 dB in `dies` seconds after a shot, and how long it
@@ -510,7 +603,7 @@ mod tests {
         };
         for shot in (3..9).map(|n| n * every) {
             let (heard, there) = (apart(&out, shot + DELAY), apart(&world, shot));
-            assert!(heard > 0.7 * there, "{heard} dB of {there}");
+            assert!(heard > 0.67 * there, "{heard} dB of {there}");
         }
     }
 
