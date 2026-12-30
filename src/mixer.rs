@@ -804,7 +804,7 @@ fn read(
 
 const LINES: usize = 16;
 /// How many shots at once may wait for their beat.
-const MOST_DUE: usize = 32;
+const MOST_DUE: usize = 64;
 /// How many places at once may be fading out.
 const LEAVING: usize = 3;
 
