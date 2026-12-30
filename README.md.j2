@@ -1,0 +1,108 @@
+{% extends "base.md.j2" %}
+
+{% block screenshots %}
+{{ screenshot("crack-thump", alt="Waveform of a rifle shot heard from 60 m: a sharp crack at 92 ms, the muzzle blast at 175 ms, then echoes from the street") }}
+
+A supersonic bullet outruns the sound of the gun that fired it. Downrange you hear the bullet's crack first and
+the thump of the muzzle after it, and the gap tells you how far away the gun is. Nothing in crackthump puts that
+gap there on purpose. It comes out because the bullet and the blast each take the time they take.
+
+{{ toc() }}
+{% endblock %}
+
+{% block toc %}{% endblock %}
+
+{% block install %}
+## Installation
+
+```sh
+cargo add --git https://github.com/Garulf/crackthump
+```
+
+It needs Rust 1.98 or newer and has no dependencies.
+{% endblock %}
+
+{% block usage %}
+## Listen
+
+GitHub won't play these in the page, so open one and download it. Turn your speakers down first.
+
+| Sound | What happens |
+| --- | --- |
+| [Open field](docs/sounds/open-field.mp3) | Glock 17, M4A1, Remington 870, Gepard Lynx in .50 BMG |
+| [Street](docs/sounds/street.mp3) | The same four guns between brick walls |
+| [Parking garage](docs/sounds/parking-garage.mp3) | The same in bare concrete |
+| [Bedroom](docs/sounds/bedroom.mp3) | The same in a small furnished room |
+| [Rapid fire](docs/sounds/rapid-fire-street.mp3) | M4A1, AKM and MP5 on full auto |
+| [Suppressed](docs/sounds/suppressed.mp3) | Glock, M4A1 and Ruger 10/22 with a suppressor, the first two also without |
+| [Distance and walls](docs/sounds/distance-and-walls.mp3) | An AKM at 20 m, at 100 m, round a corner, in the next room, and firing past you |
+
+{{ screenshot("places", alt="Spectrograms of one .50 calibre shot in four places. It is gone in a quarter of a second in a field and is still ringing after nearly two in a garage") }}
+
+That is the same .50 calibre shot four times. Only the walls changed.
+
+Render them yourself with `cargo run --release --example render -- out`.
+
+## Usage
+
+This is `examples/one_shot.rs`, the shot in the first picture:
+
+{{ snippet("examples/one_shot.rs", "// readme:start", "// readme:end") }}
+
+In a game you would trace rays from the listener to fill in `Surroundings`, tell `Between` what is in the way of
+each gun, and call `Mixer::render` from the audio thread. `boxed` is a shortcut for trying things out.
+
+`arsenal::GUNS` has 49 guns. A new one is a row of dimensions: cartridge, barrel length, muzzle device, bolt mass
+and travel, weight. The sound follows from those.
+{% endblock %}
+
+{% block extra %}
+## How it works
+
+1. `interior` burns the powder behind the bullet and gets the pressure, the gas temperature and the muzzle velocity.
+2. `gas` solves the Euler equations for what leaves the barrel, through a suppressor's baffles if there is one, and
+   takes the blast wave off at a probe outside.
+3. `shockwave` works out the N-wave the bullet drags along while it is supersonic.
+4. `action` adds the slide or bolt hitting its stops, for the shooter's own gun.
+5. `acoustics` and `room` take all of that through the world: spreading, air absorption, reflections, diffraction
+   round edges, walls that let some sound through, and the reverberation of the place.
+6. `mixer` plays it in stereo with a model of what loud sound does to an ear, since no speaker can play 165 dB.
+
+Every round is burnt with its own small differences in powder and pressure, so no two shots in a burst are the same.
+
+### What it costs
+
+Solving a barrel takes about 0.1 to 0.5 s, so bake a handful of rounds per gun ahead of time and pick from them.
+After that a shot takes 15 microseconds to compose. In a firefight of 232 shots, mixing took 1.6 % of one core of an
+Apple M1. `cargo test --release -- --ignored --nocapture` measures it on your machine.
+
+## Is it accurate?
+
+`cargo run --release --example accuracy` holds the simulation against published measurements and exact solutions, and
+prints the source of each. 337 of 356 comparisons are within their limits. It exits with an error because of the
+other 19, which I left in rather than widen the limits:
+
+- Revolvers and .45 pistols come out 3 to 5 dB too quiet to the side and rear. The gap between a revolver's
+  cylinder and barrel isn't modelled.
+- A 12 gauge is 3 to 4 dB too quiet at some angles.
+- A suppressor on a .308 takes off 21 dB where 26 dB was measured.
+- An M16A4 is 4 dB too quiet at 3.67 m on average. Two studies of that rifle differ by about as much.
+- Single shots of a .308 bolt action vary less than real ones do.
+- 6 mm glass blocks 5 to 6 dB too much at two frequencies.
+- One .22 angle and one short-barrel pressure are just outside.
+
+Two things are fitted to data. Each powder's burn rate is set so that the cartridge reaches its published pressure
+and velocity from a test barrel, and one loss factor for suppressor baffles is set on measurements of a .22. The
+rest is geometry, material data and gas dynamics.
+{% endblock %}
+
+{% block contributing %}
+## Contributing
+
+Measurements are the most useful thing you can send. If you have a calibrated recording or a paper with peak levels
+that crackthump gets wrong, open an [issue](https://github.com/Garulf/crackthump/issues) with the gun, the distance
+and the angle.
+
+Run `cargo test --release` before a pull request. The README is generated, so edit `README.md.j2` and run
+`readwright render`.
+{% endblock %}

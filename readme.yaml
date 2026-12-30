@@ -1,0 +1,7 @@
+project:
+  name: crackthump
+  owner: Garulf
+  repo: crackthump
+  license: GPL-3.0
+  tagline: "Gunshots computed from the gun: powder gas, muzzle blast, the bullet's shock wave and the way through the world. A Rust library that plays no recordings."
+badges: [{preset: ci, workflow: ci.yml}, license]
