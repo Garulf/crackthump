@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::air;
+use crate::ears::Ears;
 use crate::room::{RINGS_AFTER, Room};
 
 /// Frames a second played; waves are kept at twice this.
@@ -159,6 +160,14 @@ impl Mixer {
         Self {
             ears: None,
             ..Self::new()
+        }
+    }
+
+    /// What quiet sounds are turned up or down by; peaks stay under full
+    /// scale at any.
+    pub fn set_volume(&mut self, volume: f32) {
+        if let Some(ears) = &mut self.ears {
+            ears.set_volume(volume);
         }
     }
 
@@ -520,94 +529,6 @@ fn hadamard(x: &mut [f32; LINES]) {
     }
 }
 
-/// From pascals to a loudspeaker, in the two steps an ear takes. How loud
-/// the last tenth of a second was sets the level, quickly down and slowly up
-/// again, so that a room still dies away as it should after a shot; and the
-/// millisecond of the blast itself, 20 dB above that, is held to full scale.
-struct Ears {
-    ahead: [[f32; 2]; LOOKAHEAD],
-    at: usize,
-    /// Mean square over the ear's integration time, Pa^2.
-    energy: f32,
-    /// What the ear has adapted to, dB.
-    level: f32,
-    sense: f32,
-    /// Pa.
-    peak: f32,
-    limit: f32,
-}
-
-const LOOKAHEAD: usize = 48;
-
-impl Ears {
-    const INTEGRATION: f32 = 0.035;
-    /// The level played at [`Self::LOUDEST`], and how the ones below follow.
-    const LOUDEST_DB: f32 = 142.0;
-    const LOUDEST: f32 = 0.30;
-    const RATIO: f32 = 2.5;
-    const LINEAR_BELOW_DB: f32 = 85.0;
-    const RECOVERY_DB_PER_S: f32 = 14.0;
-    const PEAK_HOLD: f32 = 0.006;
-    const CEILING: f32 = 0.92;
-
-    fn new() -> Self {
-        let quiet = Self::LINEAR_BELOW_DB;
-        Self {
-            ahead: [[0.0; 2]; LOOKAHEAD],
-            at: 0,
-            energy: 0.0,
-            level: quiet,
-            sense: Self::sense(quiet),
-            peak: 0.0,
-            limit: 1.0,
-        }
-    }
-
-    /// Output per pascal when adapted to `db`.
-    fn sense(db: f32) -> f32 {
-        let db = db.max(Self::LINEAR_BELOW_DB);
-        Self::LOUDEST * 10f32.powf((db - Self::LOUDEST_DB) / Self::RATIO / 20.0)
-            / (20e-6 * 10f32.powf(db / 20.0))
-    }
-
-    fn hear(&mut self, block: &mut [[f32; 2]]) {
-        const EVERY: usize = 8;
-        const ATTACK: f32 = 0.12;
-        const RATE: f32 = OUTPUT_RATE as f32;
-        let forget = 1.0 / (Self::INTEGRATION * RATE);
-        let release = (-1.0 / (Self::PEAK_HOLD * RATE)).exp();
-        let recover = Self::RECOVERY_DB_PER_S * EVERY as f32 / RATE;
-        let mut target = self.sense;
-        for (i, frame) in block.iter_mut().enumerate() {
-            self.energy +=
-                forget * (0.5 * (frame[0] * frame[0] + frame[1] * frame[1]) - self.energy);
-            if i % EVERY == 0 {
-                let now = 10.0 * (self.energy.max(1e-12) / 4e-10).log10();
-                self.level = now.max(self.level - recover).max(Self::LINEAR_BELOW_DB);
-                target = Self::sense(self.level);
-            }
-            self.sense += ATTACK * (target - self.sense);
-            self.peak = (self.peak * release).max(frame[0].abs().max(frame[1].abs()));
-            self.limit +=
-                ATTACK * (Self::CEILING / (self.peak * self.sense).max(Self::CEILING) - self.limit);
-            let heard = std::mem::replace(&mut self.ahead[self.at], *frame);
-            self.at = (self.at + 1) % LOOKAHEAD;
-            *frame = heard.map(|p| soft(p * self.sense * self.limit));
-        }
-    }
-}
-
-/// Straight to 0.8, then bends so that nothing passes 1.
-fn soft(x: f32) -> f32 {
-    const KNEE: f32 = 0.8;
-    let over = x.abs() - KNEE;
-    if over <= 0.0 {
-        x
-    } else {
-        x.signum() * (KNEE + (1.0 - KNEE) * (over / (1.0 - KNEE)).tanh())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,7 +554,11 @@ mod tests {
                 .max_by(|a, b| out[*a][e].abs().total_cmp(&out[*b][e].abs()))
                 .unwrap()
         };
-        assert!(peak(0).abs_diff(301 + LOOKAHEAD) <= 1, "{}", peak(0));
+        assert!(
+            peak(0).abs_diff(301 + crate::ears::DELAY) <= 1,
+            "{}",
+            peak(0)
+        );
         assert!((peak(1) - peak(0)).abs_diff(24) <= 1);
         assert!(mixer.is_silent());
         assert_eq!(mixer.spent.len(), 1);
@@ -706,26 +631,6 @@ mod tests {
         );
     }
 
-    /// A hall's tail must fall after the shot, never swell.
-    #[test]
-    fn a_dying_room_never_swells() {
-        let mut ears = Ears::new();
-        let mut heard = vec![];
-        for i in 0..300 {
-            let mut block = [[0.0f32; 2]; BLOCK];
-            for (k, frame) in block.iter_mut().enumerate() {
-                let t = (i * BLOCK + k) as f32 / OUTPUT_RATE as f32;
-                let blast = if t < 0.0003 { 1500.0 } else { 0.0 };
-                *frame = [blast + 40.0 * 10f32.powf(-3.0 * t / 2.0) * (2500.0 * t).sin(); 2];
-            }
-            ears.hear(&mut block);
-            heard.push(block.iter().map(|f| f[0] * f[0]).sum::<f32>());
-        }
-        let mean = |from: usize| heard[from..from + 40].iter().sum::<f32>();
-        let levels: Vec<f32> = (1..7).map(|i| mean(i * 40)).collect();
-        assert!(levels.windows(2).all(|w| w[1] < w[0]), "{levels:?}");
-    }
-
     #[test]
     fn nothing_passes_full_scale() {
         let mut mixer = Mixer::new();
@@ -742,7 +647,7 @@ mod tests {
         assert!(
             out.iter()
                 .flatten()
-                .all(|x| x.is_finite() && x.abs() <= 1.0)
+                .all(|x| x.is_finite() && x.abs() <= 0.9)
         );
     }
 }

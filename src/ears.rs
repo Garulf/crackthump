@@ -1,0 +1,339 @@
+//! From pascals to a loudspeaker, in the two steps an ear takes. How loud the
+//! last tenth of a second was sets the level, quickly down and slowly up
+//! again, so that a room still dies away as it should after a shot; and the
+//! millisecond of the blast itself, 20 dB above that, is held under full
+//! scale.
+//!
+//! The gain is down before a blast arrives and stays where it is until the
+//! blast is over, so that the wave comes out smaller but in its own shape.
+
+use crate::mixer::OUTPUT_RATE;
+
+const RATE: f32 = OUTPUT_RATE as f32;
+/// How long the gain takes to come down, frames.
+const RAMP: usize = 96;
+/// How long it stays down after a peak, frames: about the length of a rifle's
+/// blast.
+const HOLD: usize = 96;
+const WINDOW: usize = RAMP + 1 + HOLD;
+/// Peaks between two frames are found from this many round them.
+const TAPS: usize = 12;
+const BETWEEN: usize = 3;
+/// How much later everything comes out than it went in, frames.
+pub const DELAY: usize = RAMP - 1 + TAPS / 2;
+
+pub struct Ears {
+    volume: f32,
+    ceiling: f32,
+    /// Mean square over the ear's integration time, Pa^2.
+    energy: f32,
+    /// What the ear has adapted to, dB.
+    level: f32,
+    /// Output per pascal at that.
+    sense: f32,
+    late: Late,
+    between: [[f32; TAPS]; BETWEEN],
+    allowed: Lowest,
+    gain: f32,
+    ramp: Ramp,
+}
+
+impl Ears {
+    const INTEGRATION: f32 = 0.035;
+    /// The level played at [`Self::LOUDEST`], and how the ones below follow.
+    const LOUDEST_DB: f32 = 142.0;
+    const LOUDEST: f32 = 0.30;
+    const RATIO: f32 = 2.5;
+    const LINEAR_BELOW_DB: f32 = 85.0;
+    const RECOVERY_DB_PER_S: f32 = 14.0;
+    const RELEASE: f32 = 0.003;
+    /// 1 dB below full scale.
+    const CEILING: f32 = 0.891;
+
+    pub fn new() -> Self {
+        let quiet = Self::LINEAR_BELOW_DB;
+        Self {
+            volume: 1.0,
+            ceiling: Self::CEILING,
+            energy: 0.0,
+            level: quiet,
+            sense: Self::sense(quiet),
+            late: Late::new(),
+            between: std::array::from_fn(|i| interpolator((i + 1) as f64 / (BETWEEN + 1) as f64)),
+            allowed: Lowest::new(),
+            gain: Self::sense(quiet),
+            ramp: Ramp::at(Self::sense(quiet)),
+        }
+    }
+
+    /// Louder than 1 brings up what is quiet, never the peaks.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+        self.ceiling = Self::CEILING * volume.min(1.0);
+    }
+
+    /// Output per pascal when adapted to `db`.
+    fn sense(db: f32) -> f32 {
+        let db = db.max(Self::LINEAR_BELOW_DB);
+        Self::LOUDEST * 10f32.powf((db - Self::LOUDEST_DB) / Self::RATIO / 20.0)
+            / (20e-6 * 10f32.powf(db / 20.0))
+    }
+
+    pub fn hear(&mut self, block: &mut [[f32; 2]]) {
+        const EVERY: usize = 8;
+        let forget = 1.0 / (Self::INTEGRATION * RATE);
+        let release = (1.0 / (Self::RELEASE * RATE)).exp();
+        let recover = Self::RECOVERY_DB_PER_S * EVERY as f32 / RATE;
+        for (i, frame) in block.iter_mut().enumerate() {
+            self.energy +=
+                forget * (0.5 * (frame[0] * frame[0] + frame[1] * frame[1]) - self.energy);
+            if i % EVERY == 0 {
+                let now = 10.0 * (self.energy.max(1e-12) / 4e-10).log10();
+                self.level = now.max(self.level - recover).max(Self::LINEAR_BELOW_DB);
+                self.sense = Self::sense(self.level) * self.volume;
+            }
+            self.late.push(*frame);
+            let peak = self.late.peak(&self.between);
+            let allowed = self
+                .allowed
+                .with(self.sense.min(self.ceiling / peak.max(1e-9)));
+            self.gain = allowed.min(self.gain * release);
+            let gain = self.ramp.with(self.gain);
+            *frame = self.late.back(DELAY).map(|p| p * gain);
+        }
+    }
+}
+
+/// The last frames, each ear's in a row, written twice so that any few of
+/// them lie together.
+struct Late {
+    ears: [[f32; 2 * Self::KEPT]; 2],
+    newest: usize,
+}
+
+impl Late {
+    const KEPT: usize = 128;
+
+    fn new() -> Self {
+        const { assert!(Self::KEPT > DELAY && Self::KEPT >= TAPS) }
+        Self {
+            ears: [[0.0; 2 * Self::KEPT]; 2],
+            newest: 0,
+        }
+    }
+
+    fn push(&mut self, frame: [f32; 2]) {
+        self.newest = (self.newest + 1) % Self::KEPT;
+        for (ear, x) in self.ears.iter_mut().zip(frame) {
+            ear[self.newest] = x;
+            ear[self.newest + Self::KEPT] = x;
+        }
+    }
+
+    fn back(&self, frames: usize) -> [f32; 2] {
+        self.ears
+            .each_ref()
+            .map(|ear| ear[self.newest + Self::KEPT - frames])
+    }
+
+    /// The highest that either ear's wave gets from the middle one of the
+    /// last [`TAPS`] frames to the next.
+    fn peak(&self, between: &[[f32; TAPS]; BETWEEN]) -> f32 {
+        let mut peak = 0.0f32;
+        for ear in &self.ears {
+            let last = &ear[self.newest + Self::KEPT + 1 - TAPS..=self.newest + Self::KEPT];
+            peak = peak.max(last[TAPS / 2 - 1].abs()).max(last[TAPS / 2].abs());
+            for taps in between {
+                let x: f32 = taps.iter().zip(last).map(|(t, x)| t * x).sum();
+                peak = peak.max(x.abs());
+            }
+        }
+        peak
+    }
+}
+
+/// What gives a wave's value at `part` of the way between two frames: a
+/// windowed sinc.
+fn interpolator(part: f64) -> [f32; TAPS] {
+    use std::f64::consts::PI;
+    let weights: [f64; TAPS] = std::array::from_fn(|i| {
+        let away = part - (i as f64 - (TAPS / 2 - 1) as f64);
+        let window = (PI * away / TAPS as f64).cos().powi(2);
+        (PI * away).sin() / (PI * away) * window
+    });
+    let sum: f64 = weights.iter().sum();
+    weights.map(|w| (w / sum) as f32)
+}
+
+/// The lowest of the last [`WINDOW`] values: those that no later one is
+/// below, in a ring, each with when it came.
+struct Lowest {
+    kept: [(u32, f32); WINDOW],
+    first: usize,
+    count: usize,
+    now: u32,
+}
+
+impl Lowest {
+    fn new() -> Self {
+        Self {
+            kept: [(0, 0.0); WINDOW],
+            first: 0,
+            count: 0,
+            now: 0,
+        }
+    }
+
+    fn with(&mut self, value: f32) -> f32 {
+        self.now = self.now.wrapping_add(1);
+        while self.count > 0 && self.kept[(self.first + self.count - 1) % WINDOW].1 >= value {
+            self.count -= 1;
+        }
+        if self.count > 0 && self.now.wrapping_sub(self.kept[self.first].0) >= WINDOW as u32 {
+            self.first = (self.first + 1) % WINDOW;
+            self.count -= 1;
+        }
+        self.kept[(self.first + self.count) % WINDOW] = (self.now, value);
+        self.count += 1;
+        self.kept[self.first].1
+    }
+}
+
+/// The mean of the last [`RAMP`] values.
+struct Ramp {
+    kept: [f32; RAMP],
+    at: usize,
+    sum: f64,
+}
+
+impl Ramp {
+    fn at(value: f32) -> Self {
+        Self {
+            kept: [value; RAMP],
+            at: 0,
+            sum: f64::from(value) * RAMP as f64,
+        }
+    }
+
+    fn with(&mut self, value: f32) -> f32 {
+        let gone = std::mem::replace(&mut self.kept[self.at], value);
+        self.at += 1;
+        if self.at == RAMP {
+            // Summed anew once round, so that rounding never adds up.
+            self.at = 0;
+            self.sum = self.kept.iter().map(|x| f64::from(*x)).sum();
+        } else {
+            self.sum += f64::from(value) - f64::from(gone);
+        }
+        (self.sum / RAMP as f64) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heard(ears: &mut Ears, wave: impl Iterator<Item = f32>) -> Vec<f32> {
+        let mut frames: Vec<[f32; 2]> = wave.map(|x| [x; 2]).collect();
+        frames.chunks_mut(128).for_each(|block| ears.hear(block));
+        frames.iter().map(|f| f[0]).collect()
+    }
+
+    /// A blast of `peak` pascals: 0.3 ms of pressure, then the pull after it.
+    fn blast(peak: f32) -> impl Fn(usize) -> f32 {
+        move |i| {
+            let t = i as f32 / (0.0003 * RATE);
+            peak * (1.0 - t) * (-0.6 * t).exp()
+        }
+    }
+
+    /// The highest point of the wave itself, on eight times as many points.
+    fn true_peak(wave: &[f32]) -> f64 {
+        const REACH: i64 = 24;
+        let value = |i: i64, part: f64| -> f64 {
+            (1 - REACH..=REACH)
+                .map(|k| {
+                    let away = std::f64::consts::PI * (part - k as f64);
+                    let sinc = if away == 0.0 { 1.0 } else { away.sin() / away };
+                    let window = (away / (2 * REACH) as f64).cos().powi(2);
+                    let x = usize::try_from(i + k).ok().and_then(|i| wave.get(i));
+                    sinc * window * f64::from(*x.unwrap_or(&0.0))
+                })
+                .sum()
+        };
+        (0..wave.len() as i64)
+            .flat_map(|i| (0..8).map(move |p| value(i, f64::from(p) / 8.0).abs()))
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_blast_comes_out_in_its_own_shape() {
+        for peak in [30.0, 300.0, 3000.0] {
+            let wave = blast(peak);
+            let out = heard(
+                &mut Ears::new(),
+                (0..4000).map(|i| if i < 1000 { 0.0 } else { wave(i - 1000) }),
+            );
+            let scale = out[1000 + DELAY] / peak;
+            for i in 0..HOLD {
+                let (got, due) = (out[1000 + DELAY + i], scale * wave(i));
+                assert!(
+                    (got - due).abs() < 0.03 * scale * peak,
+                    "{peak} Pa, frame {i}: {got} for {due}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_burst_stays_under_the_ceiling_between_the_frames_too() {
+        for volume in [0.5, 1.0, 4.0] {
+            let mut ears = Ears::new();
+            ears.set_volume(volume);
+            let out = heard(
+                &mut ears,
+                (0..24_000).map(|i| {
+                    let shot = blast([2600.0, 800.0, 90.0][i / 4000 % 3])(i % 4000);
+                    shot + 20.0 * (i as f32 * 1.571 + 0.785).sin()
+                }),
+            );
+            let top = f64::from(ears.ceiling);
+            let peak = true_peak(&out);
+            assert!(
+                (0.9 * top..1.02 * top).contains(&peak),
+                "{peak} at volume {volume}"
+            );
+        }
+    }
+
+    /// A hall's tail must fall after the shot, never swell.
+    #[test]
+    fn a_dying_room_never_swells() {
+        let out = heard(
+            &mut Ears::new(),
+            (0..38_400).map(|i| {
+                let t = i as f32 / RATE;
+                let blast = if t < 0.0003 { 1500.0 } else { 0.0 };
+                blast + 40.0 * 10f32.powf(-3.0 * t / 2.0) * (2500.0 * t).sin()
+            }),
+        );
+        let levels: Vec<f32> = out[5120..]
+            .chunks(5120)
+            .map(|part| part.iter().map(|x| x * x).sum())
+            .collect();
+        assert!(levels.windows(2).all(|w| w[1] < w[0]), "{levels:?}");
+    }
+
+    #[test]
+    fn the_lowest_is_that_of_the_window() {
+        let values: Vec<f32> = (0..2000).map(|i| (i * 7919 % 1009) as f32).collect();
+        let mut lowest = Lowest::new();
+        for (i, value) in values.iter().enumerate() {
+            let window = &values[(i + 1).saturating_sub(WINDOW)..=i];
+            assert_eq!(
+                lowest.with(*value),
+                window.iter().copied().fold(f32::MAX, f32::min)
+            );
+        }
+    }
+}
