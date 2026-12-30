@@ -39,6 +39,7 @@ enum Step {
     /// A wall between: the way round it, how far the openings reach, and what
     /// else gets through.
     Beside,
+    Nearer,
     Tighten,
     Edges(usize),
     Passages(usize),
@@ -56,6 +57,7 @@ struct Front {
     material: Material,
 }
 
+#[derive(Clone)]
 pub struct Search {
     gun: Vec3,
     listener: Vec3,
@@ -68,11 +70,13 @@ pub struct Search {
     front: Option<Front>,
     over: Option<Vec3>,
     beside: Option<Vec3>,
+    /// The way beside it that was found last time.
+    last_beside: Option<Vec3>,
     theirs: Outlook<WAYS_OUT>,
     reached: [bool; WAYS_OUT],
     shared: f32,
-    /// How far from the gun the opening is, m, and how far to each side of the
-    /// line of sight it reaches, as angles.
+    /// How far from the gun the opening is, m, 0 when no wall tells, and how far
+    /// to each side of the line of sight it reaches, as angles.
     inside: f32,
     sides: [f32; 2],
 }
@@ -89,6 +93,7 @@ impl Search {
             front: None,
             over: None,
             beside: None,
+            last_beside: None,
             theirs: Outlook {
                 from: gun,
                 turned: 0.0,
@@ -111,6 +116,7 @@ impl Search {
             all: all || self.step != Step::Done,
             before: self.found(),
             looks: self.looks,
+            last_beside: self.beside.or(self.last_beside),
             ..Self::new(gun, listener)
         };
         self.theirs.turned = turned;
@@ -118,6 +124,11 @@ impl Search {
 
     pub fn done(&self) -> bool {
         self.step == Step::Done
+    }
+
+    /// Whether it is known what is straight between the two.
+    pub fn begun(&self) -> bool {
+        self.step != Step::Front
     }
 
     /// What is known so far; nothing before the first step.
@@ -151,10 +162,11 @@ impl Search {
         let Some(front) = self.front else {
             return self.opening();
         };
-        let long = |bend: &Vec3| length(sub(*bend, self.listener)) + length(sub(self.gun, *bend));
         let around = [self.over, self.beside];
         Between::Wall {
-            around: (around.into_iter().flatten()).min_by(|a, b| long(a).total_cmp(&long(b))),
+            around: (around.iter().flatten())
+                .min_by(|a, b| self.long(**a).total_cmp(&self.long(**b)))
+                .copied(),
             shared: self.shared,
             thickness: front.thickness,
             material: front.material,
@@ -198,6 +210,11 @@ impl Search {
             _ => {}
         }
         new
+    }
+
+    /// The way round by `bend`, m.
+    fn long(&self, bend: Vec3) -> f32 {
+        length(sub(bend, self.listener)) + length(sub(self.gun, bend))
     }
 
     /// From the gun to the listener.
@@ -263,13 +280,28 @@ impl Search {
                     self.finish()
                 }
             }
-            Step::Beside => match meet(view, &self.theirs) {
-                Some(bend) if self.both_see(look, bend)? => {
-                    self.beside = Some(bend);
-                    Step::Tighten
+            Step::Beside => {
+                for bend in [meet(view, &self.theirs), self.last_beside] {
+                    if let Some(bend) = bend
+                        && self.beside.is_none_or(|b| self.long(bend) < self.long(b))
+                        && self.both_see(look, bend)?
+                    {
+                        self.beside = Some(bend);
+                    }
                 }
-                _ => Step::Edges(0),
-            },
+                if self.beside.is_some() {
+                    Step::Tighten
+                } else {
+                    Step::Nearer
+                }
+            }
+            Step::Nearer => {
+                self.beside = self.nearest_in_sight(look)?;
+                match self.beside {
+                    Some(_) => Step::Tighten,
+                    None => Step::Edges(0),
+                }
+            }
             Step::Tighten => {
                 self.tighten(look)?;
                 Step::Edges(0)
@@ -297,7 +329,7 @@ impl Search {
 
     fn look_straight<L: Look>(&mut self, look: &mut L) -> Result<Step, L::Error> {
         /// Nearer than this a gun in sight is in the same place, m.
-        const BESIDE: f32 = 5.0;
+        const BESIDE: f32 = 2.0;
         let Some(front) = look.look(self.listener, self.gun, Some(self.gun))? else {
             let same = matches!(
                 self.before,
@@ -402,6 +434,30 @@ impl Search {
         Ok(())
     }
 
+    /// Where both see something the gun has the opening in sight, too: as close to
+    /// the listener on the way there as the gun still sees.
+    fn nearest_in_sight<L: Look>(&self, look: &mut L) -> Result<Option<Vec3>, L::Error> {
+        const HALVINGS: usize = 7;
+        let ends = (0..WAYS_OUT)
+            .filter(|i| self.reached[*i])
+            .map(|i| along(self.gun, self.theirs.way(i as f32), self.theirs.clear[i]));
+        let Some(end) = ends.min_by(|a, b| self.long(*a).total_cmp(&self.long(*b))) else {
+            return Ok(None);
+        };
+        let way = sub(end, self.listener);
+        let (mut hidden, mut seen) = (0.0, 1.0);
+        for _ in 0..HALVINGS {
+            let half = 0.5 * (hidden + seen);
+            let point = along(self.listener, way, half);
+            if look.look(self.gun, point, Some(self.gun))?.is_none() {
+                seen = half;
+            } else {
+                hidden = half;
+            }
+        }
+        Ok(Some(along(self.listener, way, seen)))
+    }
+
     /// Pulls the bend towards the straight line as far as both ends see it.
     fn tighten<L: Look>(&mut self, look: &mut L) -> Result<(), L::Error> {
         const HALVINGS: usize = 4;
@@ -435,7 +491,7 @@ impl Search {
         if self.together() == 1.0 {
             return self.finish();
         }
-        self.inside = length(sub(self.listener, self.gun));
+        self.inside = 0.0;
         Step::Mouth(0)
     }
 
@@ -474,7 +530,13 @@ impl Search {
                 self.theirs.clear[wall],
             );
             let straight = self.straight();
-            let (mut near, mut far) = (0.0, self.inside);
+            let apart = length(sub(self.listener, self.gun));
+            let last = if self.inside > 0.0 {
+                self.inside
+            } else {
+                apart
+            };
+            let (mut near, mut far) = (0.0, last);
             // Seldom does another wall end nearer than the first.
             let mut next = 0.95 * far;
             for halving in 0..=HALVINGS {
@@ -482,19 +544,22 @@ impl Search {
                 if look.look(from, point, Some(self.gun))?.is_some() {
                     far = next;
                 } else if halving == 0 {
-                    near = far;
                     break;
                 } else {
                     near = next;
                 }
                 next = 0.5 * (near + far);
             }
-            self.inside = (0.5 * (near + far)).max(2.0 * OFF_THE_WALL);
+            if far < last {
+                self.inside = (0.5 * (near + far)).max(2.0 * OFF_THE_WALL);
+            }
         }
         Ok(if i + 1 < WALLS {
             Step::Mouth(i + 1)
-        } else {
+        } else if self.inside > 0.0 {
             Step::Side(0)
+        } else {
+            self.finish()
         })
     }
 
@@ -652,6 +717,45 @@ mod tests {
         };
         let same = street.between([3.0, 80.0, 0.0], [-3.0, 0.0, 0.0]);
         assert!(matches!(same, Between::Nothing), "{same:?}");
+    }
+
+    /// Right in the door there is no telling the two places apart, and what is
+    /// said just before that is of the door, not of all there is.
+    #[test]
+    fn a_gun_that_walks_out_through_a_door_is_heard_out_of_the_door() {
+        let mut plan = Plan::room(6.0, 14.0, 1.4);
+        for y in [9.0, 7.0, 6.0, 5.4, 5.1, 5.0, 4.9, 4.7, 4.0, 2.0] {
+            match plan.between([0.0, y, 0.0], [0.0, -5.0, 0.0]) {
+                Between::Nothing => assert!(y < 5.3, "{y}"),
+                Between::Opening { at, wide, .. } => {
+                    assert!(
+                        (4.3..5.6).contains(&at[1]) && wide < 3.0,
+                        "{y}: {at:?} {wide}"
+                    );
+                }
+                wall => panic!("{y}: {wall:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_door_is_found_and_not_lost_again() {
+        let (gun, listener) = ([0.4, 16.0, 0.0], [2.4, -5.0, 0.0]);
+        let mut plan = Plan::room(6.0, 14.0, 0.6);
+        let mut search = Search::new(gun, listener);
+        let long = |by: Vec3| length(sub(by, gun)) + length(sub(listener, by));
+        for look in 0..8 {
+            let Between::Wall { shared, around, .. } = plan.search(&mut search) else {
+                panic!()
+            };
+            let bend = around.unwrap();
+            assert!(
+                long(bend) < 1.02 * long([0.3, 4.8, 0.0]),
+                "{look}: {bend:?}"
+            );
+            assert!((0.001..0.03).contains(&shared), "{look}: {shared}");
+            search.again(gun, listener, true);
+        }
     }
 
     /// From in sight to behind the wall as much gets through the door.
