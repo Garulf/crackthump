@@ -25,9 +25,9 @@ pub const OFF_THE_WALL: f32 = 0.15;
 /// How far a gun looks round itself, m.
 const FAR: f32 = 60.0;
 /// How far above the wall ways over it are looked for, m.
-const OVER: [f32; 5] = [0.6, 1.5, 4.0, 10.0, 25.0];
+const OVER: [f32; 6] = [0.3, 0.6, 1.5, 4.0, 10.0, 25.0];
 /// How far beside the straight way gaps in the wall are looked for, m.
-const GAPS: [f32; 5] = [0.3, 0.65, 1.0, 1.35, 1.7];
+const GAPS: [f32; 8] = [0.3, 0.65, 1.0, 1.35, 1.7, 2.05, 2.5, 3.0];
 /// How far from its middle the ends of an opening are looked for, m.
 const OPENS: f32 = 1.35;
 /// A listener who sees less than the first share of what the gun sees is in
@@ -45,6 +45,8 @@ enum Step {
     Over(usize),
     /// The lowest way over it.
     Lower(usize),
+    /// Up and to a side, as for a window up high.
+    Aslant(usize),
     Outlook(usize),
     Sees(usize),
     /// A wall between: the way round it, how far the openings reach, and what
@@ -424,6 +426,13 @@ impl Search {
         along(along(front, unit(to), past), by, 1.0)
     }
 
+    /// The same, so far to the left and up, m.
+    fn on_the_front(&self, [left, up]: [f32; 2]) -> Vec3 {
+        let [x, y, _] = self.straight();
+        let [x, y, _] = unit([-y, x, 0.0]);
+        self.off_the_front([left * x, left * y, up])
+    }
+
     /// The way round by `bend`, m.
     fn long(&self, bend: Vec3) -> f32 {
         length(sub(bend, self.listener)) + length(sub(self.gun, bend))
@@ -447,6 +456,25 @@ impl Search {
                     Step::Lower(0)
                 } else if i + 1 < OVER.len() {
                     Step::Over(i + 1)
+                } else {
+                    Step::Aslant(0)
+                }
+            }
+            Step::Aslant(i) => {
+                /// How far to either side, less than a window is wide apart, and
+                /// how far up, m.
+                const ASIDE: [f32; 4] = [0.65, 1.3, 1.95, 2.6];
+                const UP: f32 = 0.6;
+                for aside in [ASIDE[i], -ASIDE[i]] {
+                    let point = self.on_the_front([aside, UP]);
+                    if self.both_see(look, point)? {
+                        self.beside = Some(point);
+                        self.step = Step::Tighten(0);
+                        return Ok(());
+                    }
+                }
+                if i + 1 < ASIDE.len() {
+                    Step::Aslant(i + 1)
                 } else {
                     self.leg = Leg::Beside;
                     Step::Outlook(0)
@@ -547,10 +575,7 @@ impl Search {
                     [0.0, -2.2],
                     [0.0, -3.2],
                 ];
-                let [x, y, _] = self.straight();
-                let [left, up] = THERE[i];
-                let [x, y, _] = unit([-y, x, 0.0]);
-                let point = self.off_the_front([left * x, left * y, up]);
+                let point = self.on_the_front(THERE[i]);
                 if self.both_see(look, point)? {
                     self.beside = Some(point);
                     Step::Tighten(0)
@@ -960,9 +985,29 @@ impl Search {
         Some(along(bend, unit([-y, x, 0.0]), left * metres))
     }
 
+    /// In a window's corner the way goes by two edges, and what is looked for along
+    /// one must not graze it.
+    fn off_the_other_edge(&self) -> Vec3 {
+        const OFF: f32 = 0.05;
+        let Some(bend) = self.beside else {
+            return [0.0; 3];
+        };
+        let is_upright = self.is_more_upright(bend);
+        let off = if is_upright {
+            self.aside(bend)
+        } else {
+            -self.below(bend)
+        };
+        if off.abs() < OFF {
+            return [0.0; 3];
+        }
+        let away = if is_upright { [0, 1] } else { [3, 2] };
+        self.towards(away[usize::from(off < 0.0)]).map(|x| OFF * x)
+    }
+
     fn is_free_aside<L: Look>(&self, look: &mut L, metres: f32) -> Result<bool, L::Error> {
         let point = self.aside_of_the_way(metres).unwrap_or(self.gun);
-        self.both_see(look, point)
+        self.both_see(look, along(point, self.off_the_other_edge(), 1.0))
     }
 
     /// Whether a way on the other side is another than the first: something is
@@ -1886,6 +1931,65 @@ mod tests {
         }
     }
 
+    /// Walls whole but for a window up high, a slot, and a door behind another.
+    fn openings() -> [Plan; 3] {
+        let wall = |y: f32, [left, right]: [f32; 2], [low, high]: [f32; 2]| {
+            let deep = [y, y + 0.2];
+            [
+                [[-40.0, left], deep, [-40.0, 40.0]],
+                [[right, 40.0], deep, [-40.0, 40.0]],
+                [[left, right], deep, [-40.0, low]],
+                [[left, right], deep, [high, 40.0]],
+            ]
+        };
+        [
+            wall(0.0, [0.8, 1.8], [1.7, 2.25]).to_vec(),
+            wall(0.0, [-40.0, 40.0], [1.73, 1.98]).to_vec(),
+            [
+                wall(0.0, [1.0, 2.0], [0.0, 2.1]),
+                wall(2.0, [0.4, 1.5], [0.0, 2.1]),
+            ]
+            .concat(),
+        ]
+        .map(|blocks| Plan {
+            window: None,
+            walls: vec![],
+            blocks,
+            high: 0.0,
+            rays: 0,
+        })
+    }
+
+    #[test]
+    fn an_opening_is_found_and_found_alike_from_either_side() {
+        let names = ["high window", "slot", "two doors"];
+        for ((name, mut plan), side) in names.into_iter().zip(openings()).zip([0.0, 0.0, -1.2]) {
+            let gun = [side, 4.0, 1.4];
+            let mut walked = |from: f32, step: f32| -> Vec<[f32; 3]> {
+                let at = |i: usize| [from + step * i as f32, -5.0, 1.6];
+                let mut search = Search::new(gun, at(0));
+                (0..=80)
+                    .map(|i| {
+                        search.again(gun, at(i), true);
+                        {
+                            let way = plan.search(&mut search);
+                            round_edges(gun, at(i), &way).map(|p| 20.0 * p.max(1e-3).log10())
+                        }
+                    })
+                    .collect()
+            };
+            let (there, back) = (walked(-0.5, 0.05), walked(3.5, -0.05));
+            for (i, (there, back)) in there.iter().zip(back.iter().rev()).enumerate() {
+                let x = 0.05 * i as f32 - 0.5;
+                let off = (0..3)
+                    .map(|b| (there[b] - back[b]).abs())
+                    .fold(0.0, f32::max);
+                assert!(off < 4.0, "{name} at {x:.2} m: {there:.1?} {back:.1?}");
+                assert!(there[1] > -45.0, "{name} at {x:.2} m: {there:.1?}");
+            }
+        }
+    }
+
     /// The worst jump, dB, and the most rays, as a gun and a listener go on by
     /// steps, or stand still.
     fn walk(name: &str, plan: &mut Plan, from: [Vec3; 2], steps: [Vec3; 2], times: usize) -> f32 {
@@ -1968,6 +2072,7 @@ mod tests {
                 .map(|x| [[x, x + 0.4], [0.0, 0.12], [0.0, 2.0]])
                 .collect(),
         );
+        let [high_window, slot, two_doors] = openings();
         let landing = plan(stairs);
         let (still, x, y) = ([0.0; 3], [0.05, 0.0, 0.0], [0.0, 0.05, 0.0]);
         let mut wrong = vec![];
@@ -2022,6 +2127,27 @@ mod tests {
                 130,
             ),
             (
+                "high window",
+                &high_window,
+                [[0.0, 4.0, 1.4], [-3.0, -5.0, 1.6]],
+                [still, x],
+                160,
+            ),
+            (
+                "slot under a roof",
+                &slot,
+                [[0.0, 4.0, 1.4], [-3.0, -5.0, 1.6]],
+                [still, x],
+                120,
+            ),
+            (
+                "two doors",
+                &two_doors,
+                [[-1.2, 4.0, 1.4], [-2.0, -5.0, 1.6]],
+                [still, x],
+                120,
+            ),
+            (
                 "fence",
                 &fence,
                 [[-3.01, 4.0, 1.6], [-3.01, -8.0, 1.6]],
@@ -2056,6 +2182,8 @@ mod tests {
                 "fence" => 12.0,
                 // Straight below the gun, from its front to its ends.
                 "balcony" => 7.5,
+                // Where it would have to bend at both doors: one bend is looked for.
+                "two doors" => 15.0,
                 _ => 5.5,
             };
             if worst > most {
