@@ -18,8 +18,9 @@ use crackthump::arsenal::{Gun, Muzzle, gun};
 use crackthump::blast::{self, Directivity};
 use crackthump::cartridge::{self, Cartridge};
 use crackthump::gas::RATE;
+use crackthump::head;
 use crackthump::interior::{NOMINAL, burn, calibrate};
-use crackthump::mixer::{Bands, Crossover, Mixer, OUTPUT_RATE, Place, Voice};
+use crackthump::mixer::{Bands, Crossover, Destination, Mixer, OUTPUT_RATE, Place, Voice};
 use crackthump::rng::Rng;
 use crackthump::scene::{Beyond, Head, Listener, Round, Shot, Site, aged_for, compose};
 use crackthump::shockwave;
@@ -1371,7 +1372,7 @@ fn out_of_a_door() -> Part {
     Part {
         heading: "What comes out of a door after a shot inside, dB against the shot at 1 m",
         source:
-            "exact: 3,000,000 rays traced through the hall and its door, heard from seven places\n  given: what a blast loses by its own strength, which rays do not"
+            "exact: 3,000,000 rays traced through the hall and its door, heard from 21 places\n  given: what a blast loses by its own strength, which rays do not"
                 .into(),
         checks,
     }
@@ -1484,9 +1485,10 @@ fn in_by_a_door() -> Part {
 
 /// Places as far from the door as the listener, all round the front of it.
 /// Straight before it alone, the bare wall opposite throws its echoes at them.
-fn before(door: &Door) -> [Vec3; 7] {
+/// The door shows each of them other echoes off two walls, if any.
+fn before(door: &Door) -> [Vec3; 21] {
     std::array::from_fn(|i| {
-        let turn = (i as f32 * 20.0 - 60.0).to_radians();
+        let turn = (i as f32 * 6.0 - 60.0).to_radians();
         let off = door.middle[1];
         along(door.middle, [turn.sin(), -turn.cos(), 0.0], off)
     })
@@ -1627,7 +1629,9 @@ fn heard_by_a_microphone(
     voices.truncate(most);
     let mut mixer = Mixer::microphone();
     enter(&mut mixer);
-    voices.into_iter().for_each(|v| mixer.play(v));
+    voices
+        .into_iter()
+        .for_each(|v| mixer.play(without_a_head(v)));
     let mut out = vec![[0.0f32; 2]; 48_000];
     mixer.render(&mut out);
     out
@@ -1648,7 +1652,7 @@ fn heard_outside(
     let mut mean = vec![[0.0; 3]; (1.0 / BIN) as usize];
     for (i, ear) in ears.into_iter().enumerate() {
         let between = by_the_door(door, muzzle, ear);
-        let some = [&rounds[i % rounds.len()], &rounds[(i + 1) % rounds.len()]];
+        let some = [&rounds[i % rounds.len()]];
         let heard = averaged(&some, |round, seed| {
             let shot = Shot {
                 gun,
@@ -1759,6 +1763,25 @@ fn played(site: &Site, at: Vec3, gun: &Gun, round: &Round, range: f32) -> Vec<[f
         .iter()
         .map(|e| std::array::from_fn(|b| e[b] / direct[b]))
         .collect()
+}
+
+/// As a bare microphone has it, which is how the rays are counted.
+fn without_a_head(voice: Voice) -> Voice {
+    let into = match voice.into {
+        Destination::Head { gains, .. } => Destination::Ears([(0.0, gains); 2]),
+        Destination::Beyond { place, gains, out } => {
+            let ears = head::ears(out.from.side, [1.0; 3], 1.0);
+            let head =
+                |b: usize| (0.5 * ears.iter().map(|(_, g)| g[b].powi(2)).sum::<f32>()).sqrt();
+            Destination::Beyond {
+                place,
+                gains: std::array::from_fn(|b| gains[b] / head(b)),
+                out,
+            }
+        }
+        into => into,
+    };
+    Voice { into, ..voice }
 }
 
 /// What the head does to sound from all sides against what it did to the
