@@ -65,8 +65,9 @@ pub struct Pace {
     /// there was any.
     fine: Vec<[f32; 2]>,
     without_fine: usize,
-    /// Where each frame lies, from the plan to the playing of it.
-    places: Vec<(usize, f32)>,
+    /// Where each frame lies and how fast the world runs there, from the plan to
+    /// the playing of it.
+    places: Vec<(usize, f32, f32)>,
     between: Taps<TAPS>,
     /// The same for the fine frames, from without what is too high for the output
     /// at the full pace to with all that is in them.
@@ -142,8 +143,10 @@ impl Pace {
         let first = TAPS / 2 - 1;
         let mut at = first;
         for _ in 0..count {
-            self.places.push((at, self.glide.part));
-            at += self.glide.step();
+            let part = self.glide.part;
+            let step = self.glide.step();
+            self.places.push((at, part, self.glide.now));
+            at += step;
         }
         (count, at - first)
     }
@@ -181,18 +184,18 @@ impl Pace {
                 room.copy_from_slice(fine);
             }
         }
-        // At 1 / FINER of the full pace all that is in them can be heard.
         let finer = FINER as f32;
-        let all = (1.0 / self.glide.now - 1.0).clamp(0.0, finer - 1.0) / (finer - 1.0);
-        let way = all * (LOWERED - 1) as f32;
-        let (row, on) = (way as usize, way.fract());
-        for (out, &(at, part)) in out.iter_mut().zip(&self.places) {
+        for (out, &(at, part, now)) in out.iter_mut().zip(&self.places) {
             *out = if part == 0.0 {
                 self.kept[at]
             } else {
                 weighed(&self.kept, at, part, &self.between)
             };
             if has_fine {
+                // At 1 / FINER of the full pace all that is in them can be heard.
+                let all = (1.0 / now - 1.0).clamp(0.0, finer - 1.0) / (finer - 1.0);
+                let way = all * (LOWERED - 1) as f32;
+                let (row, on) = (way as usize, way.fract());
                 let place = part * finer;
                 let (at, part) = (FINER * at + place as usize, place.fract());
                 let mut add = |share: f32, row: usize| {
@@ -308,6 +311,39 @@ mod tests {
             assert!(steps < 1000);
         }
         assert!(steps > 5, "{steps} ms");
+    }
+
+    /// What is very high in the world comes and goes with the pace itself, however
+    /// many frames are asked for at once.
+    #[test]
+    fn fine_waves_do_not_depend_on_the_size_of_the_blocks() {
+        let render = |hz: f32, block: usize| {
+            let rate = FINER as f32 * OUTPUT_RATE as f32;
+            let mut pace = Pace::new(128);
+            pace.set(0.2);
+            let mut out = vec![[0.0f32; 2]; 11_040];
+            let (mut made, mut done) = (0, 0);
+            while done < out.len() {
+                if done == 9_600 {
+                    pace.set(1.0);
+                }
+                let left = (block - done % block).min(out.len() - done);
+                let (count, new) = pace.plan(left);
+                let fine: Vec<[f32; 2]> = (made..made + FINER * new)
+                    .map(|i| [(std::f32::consts::TAU * (hz * i as f32 / rate).fract()).sin(); 2])
+                    .collect();
+                pace.play(&vec![[0.0; 2]; new], &fine, &mut out[done..done + count]);
+                made += FINER * new;
+                done += count;
+            }
+            out
+        };
+        for hz in [16_000.0, 36_000.0, 42_000.0] {
+            let (long, short) = (render(hz, 480), render(hz, 48));
+            let apart = long.iter().zip(&short).map(|(a, b)| (a[0] - b[0]).abs());
+            let apart = apart.fold(0.0, f32::max);
+            assert!(apart < 1e-3, "{hz} Hz: {apart}");
+        }
     }
 
     #[test]
