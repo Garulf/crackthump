@@ -14,6 +14,7 @@ mod fresnel;
 pub mod gas;
 pub mod head;
 pub mod interior;
+mod map;
 pub mod mixer;
 pub mod pace;
 pub mod rng;
