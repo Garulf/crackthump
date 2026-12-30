@@ -53,7 +53,7 @@ impl Ears {
     const INTEGRATION: f32 = 0.035;
     /// The level played at [`Self::LOUDEST`], and how the ones below follow.
     const LOUDEST_DB: f32 = 142.0;
-    const LOUDEST: f32 = 0.30;
+    const LOUDEST: f32 = 0.846;
     const RATIO: f32 = 2.5;
     const LINEAR_BELOW_DB: f32 = 85.0;
     const RECOVERY_DB_PER_S: f32 = 14.0;
