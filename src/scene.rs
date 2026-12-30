@@ -41,12 +41,15 @@ pub fn aged_for(distance: f64) -> (f64, [f32; 3]) {
 const ECHOED: f64 = 16.0;
 /// How long a rough patch of wall smears an echo, s, and the way in the air, m,
 /// that it is kept for, up to the next.
-const SMEARS: [Smear; 5] = [
+const SMEARS: [Smear; 8] = [
     Smear::new(2e-3, 3.0, 4.5),
     Smear::new(8e-3, 9.0, 18.0),
     Smear::new(28e-3, 28.0, 43.0),
-    Smear::new(28e-3, 66.0, 100.0),
-    Smear::new(28e-3, 160.0, f32::INFINITY),
+    Smear::new(28e-3, 66.0, 83.0),
+    Smear::new(28e-3, 100.0, 130.0),
+    Smear::new(28e-3, 160.0, 195.0),
+    Smear::new(28e-3, 230.0, 285.0),
+    Smear::new(28e-3, 350.0, f32::INFINITY),
 ];
 /// Echoes smeared alike, each with a pattern of its own: two of the same would
 /// make a comb.
@@ -1523,7 +1526,7 @@ mod tests {
     use crate::acoustics::{Material, boxed, direction};
     use crate::arsenal::gun;
     use crate::interior::calibrate;
-    use crate::mixer::Mixer;
+    use crate::mixer::{Crossover, Mixer};
 
     #[test]
     fn a_window_seen_near_one_post_keeps_its_sill_on_the_sightline() {
@@ -2138,6 +2141,29 @@ mod tests {
 
     /// Sound takes 70 ms from deep inside to the door, and by then most of what
     /// a yard sends back is over.
+    /// Against the air all the way, however far the way that an echo is kept for.
+    #[test]
+    fn echoes_lose_in_the_air_what_their_own_way_takes() {
+        let ours = Crossover::at(f64::from(OUTPUT_RATE));
+        for metres in [
+            20.0, 42.0, 44.0, 82.0, 99.0, 101.0, 129.0, 200.0, 290.0, 400.0, 550.0,
+        ] {
+            let kept = SMEARS[nearest_smear(metres)].metres;
+            let gains = ours.fit(air::transmission(f64::from(metres) - kept));
+            for hz in [250.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 12_000.0] {
+                let took = |metres: f64| air::absorption_db_per_m(hz) * metres;
+                let exact = -took(f64::from(metres));
+                let got = 20.0 * ours.response(gains, hz, f64::from(OUTPUT_RATE)).log10();
+                let got = f64::from(got) - took(kept);
+                // Less than this is left of nothing that was ever loud.
+                if exact > -30.0 {
+                    let off = got - exact;
+                    assert!(off.abs() < 3.0, "{hz} Hz from {metres} m: {off:.1} dB off");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_hangar_is_open_behind_only_without_a_back_wall() {
         let hangar = |back| {
