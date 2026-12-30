@@ -35,6 +35,9 @@ pub struct Ears {
     energy: f32,
     /// What the ear has adapted to, dB.
     level: f32,
+    /// The least it has heard since, dB, and for how many frames it has not been less.
+    least: f32,
+    since: usize,
     /// Output per pascal at that.
     sense: f32,
     late: Late,
@@ -65,6 +68,8 @@ impl Ears {
             ceiling: Self::CEILING,
             energy: 0.0,
             level: quiet,
+            least: quiet,
+            since: usize::MAX,
             sense: Self::sense(quiet),
             late: Late::new(),
             between: std::array::from_fn(|i| interpolator((i + 1) as f64 / (BETWEEN + 1) as f64)),
@@ -102,6 +107,22 @@ impl Ears {
             / (20e-6 * 10f32.powf(db / 20.0))
     }
 
+    /// Whether what was loud is heard to die away, `now` dB and `frames` after the
+    /// last time: it falls and falls. To an ear that recovers meanwhile it would do
+    /// so more slowly than the place has it.
+    fn is_dying_away(&mut self, now: f32, frames: usize) -> bool {
+        /// What is further below the loudest is no more of it, dB.
+        const HEARD: f32 = 45.0;
+        /// A ringing swings: it is less than ever once in so long, s of the world.
+        const SWINGS: f32 = 0.15;
+        self.since = self.since.saturating_add(frames);
+        if now < self.least || now >= self.level {
+            self.least = now;
+            self.since = 0;
+        }
+        now > self.level - HEARD && (self.since as f32) < SWINGS * RATE / self.pace
+    }
+
     pub fn hear(&mut self, block: &mut [[f32; 2]]) {
         const EVERY: usize = 8;
         /// Added so that in silence the energy does not shrink to where sums
@@ -117,7 +138,12 @@ impl Ears {
             if self.until == 0 {
                 self.until = EVERY;
                 let now = 10.0 * (self.energy.max(1e-12) / 4e-10).log10();
-                self.level = now.max(self.level - RECOVER).max(Self::LINEAR_BELOW_DB);
+                let rest = if self.is_dying_away(now, EVERY) {
+                    0.0
+                } else {
+                    RECOVER
+                };
+                self.level = now.max(self.level - rest).max(Self::LINEAR_BELOW_DB);
                 self.sense = Self::sense(self.level) * self.volume;
             }
             self.until -= 1;
@@ -391,6 +417,40 @@ mod tests {
             .map(|part| part.iter().map(|x| x * x).sum())
             .collect();
         assert!(levels.windows(2).all(|w| w[1] < w[0]), "{levels:?}");
+    }
+
+    /// Noise that falls by 60 dB in `dies` seconds after a shot, and how long it
+    /// takes to as it is played, from its first 5 to 35 dB.
+    fn played(dies: f32, pace: f32) -> f32 {
+        let mut ears = Ears::new();
+        ears.set_pace(pace);
+        let mut rng = crate::rng::Rng::new(5);
+        let out = heard(
+            &mut ears,
+            (0..(1.2 * dies * RATE) as usize).map(|i| {
+                let left = 10f32.powf(-3.0 * i as f32 / RATE / dies);
+                300.0 * left * rng.normal() as f32
+            }),
+        );
+        let mut left = 0.0;
+        let mut levels: Vec<f32> = (out.iter().rev())
+            .map(|x| {
+                left += f64::from(x * x);
+                (10.0 * left.log10()) as f32
+            })
+            .collect();
+        levels.reverse();
+        let at = |db: f32| levels.iter().position(|l| *l < levels[0] - db).unwrap();
+        2.0 * (at(35.0) - at(5.0)) as f32 / RATE
+    }
+
+    #[test]
+    fn a_room_dies_away_as_fast_as_it_does() {
+        for (dies, pace) in [(0.5, 1.0), (1.8, 1.0), (4.0, 1.0), (9.0, 0.2)] {
+            let played = played(dies, pace);
+            println!("{dies} s at {pace}: {played:.2} s");
+            assert!((played / dies - 1.0).abs() < 0.08, "{dies} s: {played}");
+        }
     }
 
     #[test]
