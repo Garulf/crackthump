@@ -1,0 +1,735 @@
+//! What stands between the listener and a gun, found by rays a few at a time:
+//! whoever casts them can stop after any [`Search::step`] and go on later.
+
+use std::f32::consts::{PI, TAU};
+
+use crate::acoustics::{
+    Between, Hit, LEVEL, Material, Outlook, Passage, Vec3, along, dot, length, meet, sub, unit,
+};
+
+/// Casts rays through the world.
+pub trait Look {
+    type Error;
+
+    /// The first thing on the way that stops sound. `gun` is no wall to its own
+    /// shot.
+    fn look(&mut self, from: Vec3, to: Vec3, gun: Option<Vec3>)
+    -> Result<Option<Hit>, Self::Error>;
+}
+
+/// The directions a gun looks in for a way out.
+const WAYS_OUT: usize = 32;
+/// A bend goes by a corner this far from the wall, m.
+pub const OFF_THE_WALL: f32 = 0.15;
+/// How far a gun looks round itself, m.
+const FAR: f32 = 60.0;
+/// How far above the wall ways over it are looked for, m.
+const OVER: [f32; 4] = [1.5, 4.0, 10.0, 25.0];
+/// A listener who sees less than the first share of what the gun sees is in
+/// another place, and one who sees the second in the same.
+const ELSEWHERE: f32 = 0.4;
+const TOGETHER: f32 = 0.7;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Front,
+    Over(usize),
+    Outlook(usize),
+    Sees(usize),
+    /// A wall between: the way round it, how far the openings reach, and what
+    /// else gets through.
+    Beside,
+    Tighten,
+    Edges(usize),
+    Passages(usize),
+    /// In sight: how far off the opening is, and how far it reaches.
+    Mouth(usize),
+    Side(usize),
+    Done,
+}
+
+/// The wall in the way.
+#[derive(Clone, Copy)]
+struct Front {
+    middle: Vec3,
+    thickness: f32,
+    material: Material,
+}
+
+pub struct Search {
+    gun: Vec3,
+    listener: Vec3,
+    step: Step,
+    /// Whether to go on after the first ray if it tells nothing new.
+    all: bool,
+    /// What was found last time, and how often it was looked for.
+    before: Option<Between>,
+    looks: u32,
+    front: Option<Front>,
+    over: Option<Vec3>,
+    beside: Option<Vec3>,
+    theirs: Outlook<WAYS_OUT>,
+    reached: [bool; WAYS_OUT],
+    shared: f32,
+    /// How far from the gun the opening is, m, and how far to each side of the
+    /// line of sight it reaches, as angles.
+    inside: f32,
+    sides: [f32; 2],
+}
+
+impl Search {
+    pub fn new(gun: Vec3, listener: Vec3) -> Self {
+        Self {
+            gun,
+            listener,
+            step: Step::Front,
+            all: true,
+            before: None,
+            looks: 0,
+            front: None,
+            over: None,
+            beside: None,
+            theirs: Outlook {
+                from: gun,
+                turned: 0.0,
+                clear: [0.0; WAYS_OUT],
+            },
+            reached: [false; WAYS_OUT],
+            shared: 0.0,
+            inside: 0.0,
+            sides: [0.0; 2],
+        }
+    }
+
+    /// Looks again, from where the two are now: with `all` for everything, else
+    /// whether the wall is still there, or still not.
+    pub fn again(&mut self, gun: Vec3, listener: Vec3, all: bool) {
+        const GOLDEN: f32 = 0.618_034;
+        // Each time between the last directions.
+        let turned = (self.theirs.turned + GOLDEN).fract();
+        *self = Self {
+            all: all || self.step != Step::Done,
+            before: self.found(),
+            looks: self.looks,
+            ..Self::new(gun, listener)
+        };
+        self.theirs.turned = turned;
+    }
+
+    pub fn done(&self) -> bool {
+        self.step == Step::Done
+    }
+
+    /// What is known so far; nothing before the first step.
+    pub fn found(&self) -> Option<Between> {
+        if self.step == Step::Front {
+            return self.before;
+        }
+        if !self.done() || !self.all {
+            return Some(match (self.before, self.front) {
+                (
+                    Some(Between::Wall { around, shared, .. }),
+                    Some(Front {
+                        thickness,
+                        material,
+                        ..
+                    }),
+                ) => Between::Wall {
+                    around,
+                    shared,
+                    thickness,
+                    material,
+                },
+                (Some(before @ (Between::Nothing | Between::Opening { .. })), None) => before,
+                _ => self.result(),
+            });
+        }
+        Some(self.steadied(self.result()))
+    }
+
+    fn result(&self) -> Between {
+        let Some(front) = self.front else {
+            return self.opening();
+        };
+        let long = |bend: &Vec3| length(sub(*bend, self.listener)) + length(sub(self.gun, *bend));
+        let around = [self.over, self.beside];
+        Between::Wall {
+            around: (around.into_iter().flatten()).min_by(|a, b| long(a).total_cmp(&long(b))),
+            shared: self.shared,
+            thickness: front.thickness,
+            material: front.material,
+        }
+    }
+
+    fn opening(&self) -> Between {
+        /// Beyond this an opening is as wide as the place.
+        const WIDEST: f32 = 0.42 * PI;
+        if self.inside <= 0.0 || self.shared >= 1.0 {
+            return Between::Nothing;
+        }
+        let [left, right] = self
+            .sides
+            .map(|angle| self.inside * angle.clamp(0.0, WIDEST).tan());
+        let [x, y, _] = self.straight();
+        Between::Opening {
+            at: along(
+                along(self.gun, self.straight(), self.inside),
+                unit([-y, x, 0.0]),
+                0.5 * (left - right),
+            ),
+            wide: (left + right).max(0.3),
+            shared: self.shared,
+        }
+    }
+
+    /// With what goes through on average over the last few looks: each sees a
+    /// narrow opening a little differently.
+    fn steadied(&self, new: Between) -> Between {
+        const OVER: u32 = 3;
+        let settle = |shared: &mut f32, before: f32| {
+            *shared = before + (*shared - before) / (self.looks + 1).min(OVER) as f32;
+        };
+        let mut new = new;
+        match (&mut new, self.before) {
+            (Between::Wall { shared, .. }, Some(Between::Wall { shared: before, .. }))
+            | (Between::Opening { shared, .. }, Some(Between::Opening { shared: before, .. })) => {
+                settle(shared, before);
+            }
+            _ => {}
+        }
+        new
+    }
+
+    /// From the gun to the listener.
+    fn straight(&self) -> Vec3 {
+        unit(sub(self.listener, self.gun))
+    }
+
+    /// Casts the next rays, eight at most, and goes by the listener's view of
+    /// what is round them.
+    pub fn step<L: Look>(&mut self, look: &mut L, view: &Outlook<LEVEL>) -> Result<(), L::Error> {
+        self.step = match self.step {
+            Step::Front => self.look_straight(look)?,
+            Step::Over(i) => {
+                let front = self.front.map_or(self.gun, |f| f.middle);
+                let bend = along(front, [0.0, 0.0, 1.0], OVER[i]);
+                if self.both_see(look, bend)? {
+                    self.over = Some(bend);
+                    Step::Outlook(0)
+                } else if i + 1 < OVER.len() {
+                    Step::Over(i + 1)
+                } else {
+                    Step::Outlook(0)
+                }
+            }
+            Step::Outlook(i) => {
+                self.theirs.clear[i] = self.clear(look, self.theirs.way(i as f32))?;
+                if i + 1 < WAYS_OUT {
+                    Step::Outlook(i + 1)
+                } else {
+                    Step::Sees(0)
+                }
+            }
+            Step::Sees(i) => {
+                let (way, clear) = (self.theirs.way(i as f32), self.theirs.clear[i]);
+                self.reached[i] = self.listener_sees(look, way, clear)?;
+                match (i + 1 < WAYS_OUT, self.front) {
+                    (true, _) => Step::Sees(i + 1),
+                    (false, Some(_)) => Step::Beside,
+                    (false, None) => self.apart(),
+                }
+            }
+            Step::Edges(i) => {
+                self.shared += self.reached_after(look, i)? / WAYS_OUT as f32;
+                if i + 1 < WAYS_OUT {
+                    Step::Edges(i + 1)
+                } else if self.shared == 0.0 {
+                    Step::Passages(0)
+                } else {
+                    self.shared += (1.0 - self.shared) * self.together();
+                    self.finish()
+                }
+            }
+            Step::Passages(i) => {
+                let passage = Passage::new(i, view, &self.theirs);
+                let mut free = 0;
+                for &into in &passage.into {
+                    free += usize::from(look.look(passage.from, into, None)?.is_none());
+                }
+                self.shared += passage.shared(free) / Passage::PLACES as f32;
+                if i + 1 < Passage::PLACES {
+                    Step::Passages(i + 1)
+                } else {
+                    self.finish()
+                }
+            }
+            Step::Beside => match meet(view, &self.theirs) {
+                Some(bend) if self.both_see(look, bend)? => {
+                    self.beside = Some(bend);
+                    Step::Tighten
+                }
+                _ => Step::Edges(0),
+            },
+            Step::Tighten => {
+                self.tighten(look)?;
+                Step::Edges(0)
+            }
+            Step::Mouth(i) => self.find_mouth(look, i)?,
+            Step::Side(side) => {
+                self.sides[side] = self.reach(look, [1.0, -1.0][side])?;
+                if side == 0 {
+                    Step::Side(1)
+                } else {
+                    let through = (self.sides[0] + self.sides[1]) / TAU;
+                    self.shared = through + (1.0 - through) * self.together();
+                    self.finish()
+                }
+            }
+            Step::Done => Step::Done,
+        };
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Step {
+        self.looks += 1;
+        Step::Done
+    }
+
+    fn look_straight<L: Look>(&mut self, look: &mut L) -> Result<Step, L::Error> {
+        /// Nearer than this a gun in sight is in the same place, m.
+        const BESIDE: f32 = 5.0;
+        let Some(front) = look.look(self.listener, self.gun, Some(self.gun))? else {
+            let same = matches!(
+                self.before,
+                Some(Between::Nothing | Between::Opening { .. })
+            );
+            let beside = length(sub(self.gun, self.listener)) < BESIDE;
+            if beside {
+                self.all = true;
+            }
+            return Ok(if beside || (same && !self.all) {
+                Step::Done
+            } else {
+                self.all = true;
+                Step::Outlook(0)
+            });
+        };
+        let back = look.look(self.gun, self.listener, Some(self.gun))?;
+        let through = sub(back.map_or(front.point, |h| h.point), front.point);
+        self.front = Some(Front {
+            middle: along(front.point, through, 0.5),
+            thickness: length(through).max(0.02),
+            material: front.material,
+        });
+        if !self.all && matches!(self.before, Some(Between::Wall { .. })) {
+            return Ok(Step::Done);
+        }
+        self.all = true;
+        Ok(Step::Over(0))
+    }
+
+    /// How far the gun sees along `way`, m.
+    fn clear<L: Look>(&self, look: &mut L, way: Vec3) -> Result<f32, L::Error> {
+        let hit = look.look(self.gun, along(self.gun, way, FAR), Some(self.gun))?;
+        Ok(hit.map_or(FAR, |hit| (hit.distance - OFF_THE_WALL).max(0.0)))
+    }
+
+    fn listener_sees<L: Look>(
+        &self,
+        look: &mut L,
+        way: Vec3,
+        clear: f32,
+    ) -> Result<bool, L::Error> {
+        let end = along(self.gun, way, clear);
+        Ok(look.look(self.listener, end, Some(self.gun))?.is_none())
+    }
+
+    /// Whether what goes `clear` metres that way leaves the gun's place: some of
+    /// that is in sight of the listener too, by the way out.
+    fn leaves(&self, way: Vec3, clear: f32) -> bool {
+        let out = match (self.front, self.beside) {
+            (None, _) => along([0.0; 3], self.straight(), self.inside),
+            (Some(_), Some(bend)) => sub(bend, self.gun),
+            (Some(_), None) => return true,
+        };
+        clear * dot(way, out) > dot(out, out)
+    }
+
+    fn both_see<L: Look>(&self, look: &mut L, point: Vec3) -> Result<bool, L::Error> {
+        let gun = Some(self.gun);
+        Ok(look.look(self.listener, point, gun)?.is_none()
+            && look.look(self.gun, point, gun)?.is_none())
+    }
+
+    /// The part of the angle from way `i` to the next in which the gun's sound
+    /// gets to something the listener sees.
+    fn reached_after<L: Look>(&self, look: &mut L, i: usize) -> Result<f32, L::Error> {
+        let there = |i: usize| {
+            self.reached[i] && self.leaves(self.theirs.way(i as f32), self.theirs.clear[i])
+        };
+        let here = there(i);
+        if here == there((i + 1) % WAYS_OUT) {
+            return Ok(f32::from(u8::from(here)));
+        }
+        let (mut same, mut other) = (0.0, 1.0);
+        self.halve(look, 3, |part| i as f32 + part, here, &mut same, &mut other)?;
+        let edge = 0.5 * (same + other);
+        Ok(if here { edge } else { 1.0 - edge })
+    }
+
+    /// Closes in on where what the listener sees of the gun's surroundings
+    /// changes between `same`, where it is `here`, and `other`.
+    fn halve<L: Look>(
+        &self,
+        look: &mut L,
+        times: usize,
+        index: impl Fn(f32) -> f32,
+        here: bool,
+        same: &mut f32,
+        other: &mut f32,
+    ) -> Result<(), L::Error> {
+        for _ in 0..times {
+            let half = 0.5 * (*same + *other);
+            let way = self.theirs.way(index(half));
+            let clear = self.clear(look, way)?;
+            let gets_there = self.leaves(way, clear) && self.listener_sees(look, way, clear)?;
+            if gets_there == here {
+                *same = half;
+            } else {
+                *other = half;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pulls the bend towards the straight line as far as both ends see it.
+    fn tighten<L: Look>(&mut self, look: &mut L) -> Result<(), L::Error> {
+        const HALVINGS: usize = 4;
+        let Some(bend) = self.beside else {
+            return Ok(());
+        };
+        let straight = sub(self.gun, self.listener);
+        let part = dot(sub(bend, self.listener), straight) / dot(straight, straight).max(1e-6);
+        let pull = sub(along(self.listener, straight, part.clamp(0.05, 0.95)), bend);
+        let (mut near, mut far) = (0.0, 1.0);
+        for _ in 0..HALVINGS {
+            let half = 0.5 * (near + far);
+            if self.both_see(look, along(bend, pull, half))? {
+                near = half;
+            } else {
+                far = half;
+            }
+        }
+        self.beside = Some(along(bend, pull, near));
+        Ok(())
+    }
+
+    /// How much the listener of a gun in sight is in the same place, 0 to 1.
+    fn together(&self) -> f32 {
+        let seen = self.reached.iter().filter(|r| **r).count() as f32 / WAYS_OUT as f32;
+        ((seen - ELSEWHERE) / (TOGETHER - ELSEWHERE)).clamp(0.0, 1.0)
+    }
+
+    /// What comes next for a gun in sight.
+    fn apart(&mut self) -> Step {
+        if self.together() == 1.0 {
+            return self.finish();
+        }
+        self.inside = length(sub(self.listener, self.gun));
+        Step::Mouth(0)
+    }
+
+    /// The index, as the gun's ways are counted, of the way to the listener.
+    fn index_ahead(&self) -> f32 {
+        let [x, y, _] = self.straight();
+        (y.atan2(x) / TAU * WAYS_OUT as f32 - self.theirs.turned).rem_euclid(WAYS_OUT as f32)
+    }
+
+    /// The first ways off the line of sight, on the side `sign`, that lead to
+    /// nothing the listener sees.
+    fn unseen(&self, sign: f32) -> impl Iterator<Item = usize> {
+        let ahead = self.index_ahead();
+        (0..WAYS_OUT / 4)
+            .map(move |i| {
+                let first = if sign > 0.0 {
+                    ahead.ceil()
+                } else {
+                    ahead.floor()
+                };
+                (first + sign * i as f32).rem_euclid(WAYS_OUT as f32) as usize % WAYS_OUT
+            })
+            .filter(|i| !self.reached[*i])
+    }
+
+    /// The gun's place ends where, on the way to the listener, the wall beside
+    /// the opening gets out of sight.
+    fn find_mouth<L: Look>(&mut self, look: &mut L, i: usize) -> Result<Step, L::Error> {
+        const HALVINGS: usize = 6;
+        const WALLS: usize = 4;
+        let wall = self.unseen([1.0, -1.0][i % 2]).nth(i / 2);
+        if let Some(wall) = wall {
+            let point = along(
+                self.gun,
+                self.theirs.way(wall as f32),
+                self.theirs.clear[wall],
+            );
+            let straight = self.straight();
+            let (mut near, mut far) = (0.0, self.inside);
+            // Seldom does another wall end nearer than the first.
+            let mut next = 0.95 * far;
+            for halving in 0..=HALVINGS {
+                let from = along(self.gun, straight, next);
+                if look.look(from, point, Some(self.gun))?.is_some() {
+                    far = next;
+                } else if halving == 0 {
+                    near = far;
+                    break;
+                } else {
+                    near = next;
+                }
+                next = 0.5 * (near + far);
+            }
+            self.inside = (0.5 * (near + far)).max(2.0 * OFF_THE_WALL);
+        }
+        Ok(if i + 1 < WALLS {
+            Step::Mouth(i + 1)
+        } else {
+            Step::Side(0)
+        })
+    }
+
+    /// How far the opening reaches from the line of sight to the side `sign`, as
+    /// an angle.
+    fn reach<L: Look>(&self, look: &mut L, sign: f32) -> Result<f32, L::Error> {
+        let ahead = self.index_ahead();
+        let first = if sign > 0.0 {
+            ahead.ceil()
+        } else {
+            ahead.floor()
+        };
+        let mut last = 0.0;
+        for i in 0..WAYS_OUT / 4 {
+            let off = (first - ahead).abs() + i as f32;
+            let way = (first + sign * i as f32).rem_euclid(WAYS_OUT as f32) as usize % WAYS_OUT;
+            if self.reached[way] && self.leaves(self.theirs.way(way as f32), self.theirs.clear[way])
+            {
+                last = off;
+                continue;
+            }
+            let mut beyond = off;
+            self.halve(
+                look,
+                4,
+                |off| ahead + sign * off,
+                true,
+                &mut last,
+                &mut beyond,
+            )?;
+            last = 0.5 * (last + beyond);
+            break;
+        }
+        Ok(last * TAU / WAYS_OUT as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acoustics::level;
+
+    /// Walls as high as the world, seen from above.
+    struct Plan {
+        walls: Vec<[f32; 4]>,
+        rays: usize,
+    }
+
+    impl Look for Plan {
+        type Error = ();
+
+        fn look(&mut self, from: Vec3, to: Vec3, _: Option<Vec3>) -> Result<Option<Hit>, ()> {
+            self.rays += 1;
+            let way = sub(to, from);
+            let nearest = self
+                .walls
+                .iter()
+                .filter_map(|[ax, ay, bx, by]| {
+                    let (wx, wy) = (bx - ax, by - ay);
+                    let turn = way[0] * wy - way[1] * wx;
+                    let (dx, dy) = (ax - from[0], ay - from[1]);
+                    let on = (dx * wy - dy * wx) / turn;
+                    let part = (dx * way[1] - dy * way[0]) / turn;
+                    (turn != 0.0 && (1e-5..1.0).contains(&on) && (0.0..=1.0).contains(&part))
+                        .then_some((on, [-wy, wx, 0.0]))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            Ok(nearest.map(|(on, normal)| Hit {
+                distance: on * length(way),
+                point: along(from, way, on),
+                normal: unit(normal),
+                material: Material::Brick,
+            }))
+        }
+    }
+
+    impl Plan {
+        /// A room from -`half` to `half` and from y = 5 on, `deep` metres, with a
+        /// door `wide` in the middle of the wall towards the listener.
+        fn room(half: f32, deep: f32, wide: f32) -> Self {
+            let (door, end) = (0.5 * wide, 5.0 + deep);
+            let mut walls = vec![
+                [-half, 5.0, -half, end],
+                [half, 5.0, half, end],
+                [-half, end, half, end],
+            ];
+            for y in [5.0, 4.8] {
+                walls.push([-half, y, -door, y]);
+                walls.push([door, y, half, y]);
+            }
+            walls.push([-door, 4.8, -door, 5.0]);
+            walls.push([door, 4.8, door, 5.0]);
+            Self { walls, rays: 0 }
+        }
+
+        fn view(&mut self, from: Vec3) -> Outlook<LEVEL> {
+            Outlook {
+                from,
+                turned: 0.0,
+                clear: std::array::from_fn(|i| {
+                    let end = along(from, level(i, 0.0), FAR);
+                    let hit = self.look(from, end, None).unwrap();
+                    hit.map_or(FAR, |h| h.distance) - OFF_THE_WALL
+                }),
+            }
+        }
+
+        fn search(&mut self, search: &mut Search) -> Between {
+            let view = self.view(search.listener);
+            while !search.done() {
+                let before = self.rays;
+                search.step(self, &view).unwrap();
+                assert!(self.rays - before <= 8, "{} rays", self.rays - before);
+            }
+            search.found().unwrap()
+        }
+
+        fn between(&mut self, gun: Vec3, listener: Vec3) -> Between {
+            self.search(&mut Search::new(gun, listener))
+        }
+    }
+
+    #[test]
+    fn a_gun_seen_through_a_door_is_in_another_place() {
+        for (gun, listener) in [
+            ([0.0, 9.0, 0.0], [0.0, -5.0, 0.0]),
+            ([0.3, 14.0, 0.0], [0.2, -12.0, 0.0]),
+            ([1.5, 9.0, 0.0], [-1.2, 0.0, 0.0]),
+        ] {
+            let mut plan = Plan::room(4.0, 12.0, 1.4);
+            let Between::Opening { at, wide, shared } = plan.between(gun, listener) else {
+                panic!("{gun:?} is in sight in another room");
+            };
+            assert!((at[1] - 4.9).abs() < 0.6, "{at:?}");
+            assert!(at[0].abs() < 0.5, "{at:?}");
+            assert!((0.9..2.0).contains(&wide), "{wide}");
+            assert!((0.01..0.12).contains(&shared), "{shared}");
+        }
+    }
+
+    #[test]
+    fn a_gun_in_the_same_place_is_not() {
+        let mut hall = Plan::room(6.0, 40.0, 1.0);
+        let same = hall.between([2.0, 40.0, 0.0], [-1.0, 8.0, 0.0]);
+        assert!(matches!(same, Between::Nothing), "{same:?}");
+        let mut field = Plan {
+            walls: vec![],
+            rays: 0,
+        };
+        let same = field.between([0.0, 150.0, 0.0], [0.0; 3]);
+        assert!(matches!(same, Between::Nothing), "{same:?}");
+        let mut street = Plan {
+            walls: vec![[-9.0, -200.0, -9.0, 200.0], [9.0, -200.0, 9.0, 200.0]],
+            rays: 0,
+        };
+        let same = street.between([3.0, 80.0, 0.0], [-3.0, 0.0, 0.0]);
+        assert!(matches!(same, Between::Nothing), "{same:?}");
+    }
+
+    /// From in sight to behind the wall as much gets through the door.
+    #[test]
+    fn a_door_lets_as_much_through_from_beside_it() {
+        let gun = [0.0, 9.0, 0.0];
+        let mut plan = Plan::room(4.0, 12.0, 1.4);
+        let Between::Opening { shared: before, .. } = plan.between(gun, [0.0, -3.0, 0.0]) else {
+            panic!()
+        };
+        let Between::Wall { shared, around, .. } = plan.between(gun, [2.5, -3.0, 0.0]) else {
+            panic!()
+        };
+        assert!((0.5..2.0).contains(&(shared / before)), "{shared} {before}");
+        let bend = around.unwrap();
+        let long = |by: Vec3| length(sub(by, gun)) + length(sub([2.5, -3.0, 0.0], by));
+        assert!(long(bend) < 1.02 * long([0.7, 4.8, 0.0]), "{bend:?}");
+    }
+
+    #[test]
+    fn a_first_answer_takes_two_rays() {
+        let mut plan = Plan::room(4.0, 12.0, 1.4);
+        let mut search = Search::new([3.0, 9.0, 0.0], [3.0, 0.0, 0.0]);
+        assert!(search.found().is_none());
+        let view = plan.view(search.listener);
+        let before = plan.rays;
+        search.step(&mut plan, &view).unwrap();
+        assert!(plan.rays - before <= 2);
+        assert!(matches!(search.found(), Some(Between::Wall { .. })));
+    }
+
+    /// While it looks again the last answer holds, unless the wall has gone.
+    #[test]
+    fn another_look_goes_on_from_the_last() {
+        let (gun, listener) = ([3.0, 9.0, 0.0], [3.0, 0.0, 0.0]);
+        let mut plan = Plan::room(4.0, 12.0, 1.4);
+        let mut search = Search::new(gun, listener);
+        let Between::Wall { shared, .. } = plan.search(&mut search) else {
+            panic!()
+        };
+        assert!(shared > 0.0);
+
+        search.again(gun, listener, false);
+        let before = plan.rays;
+        let view = plan.view(listener);
+        let looked = plan.rays - before;
+        search.step(&mut plan, &view).unwrap();
+        assert!(search.done() && plan.rays - before - looked <= 2);
+        assert!(matches!(search.found(), Some(Between::Wall { shared: s, .. }) if s == shared));
+
+        search.again(gun, listener, true);
+        search.step(&mut plan, &view).unwrap();
+        assert!(!search.done());
+        assert!(matches!(search.found(), Some(Between::Wall { shared: s, .. }) if s == shared));
+
+        search.again([0.0, 9.0, 0.0], [0.0; 3], false);
+        search.step(&mut plan, &view).unwrap();
+        assert!(!search.done(), "the wall has gone: all is new");
+        assert!(matches!(search.found(), Some(Between::Nothing)));
+    }
+
+    #[test]
+    fn an_opening_settles_over_a_few_looks() {
+        let (gun, listener) = ([3.0, 9.0, 0.0], [3.0, 0.0, 0.0]);
+        let mut plan = Plan::room(4.0, 12.0, 1.4);
+        let mut search = Search::new(gun, listener);
+        let mut seen = vec![];
+        for _ in 0..12 {
+            let Between::Wall { shared, .. } = plan.search(&mut search) else {
+                panic!()
+            };
+            seen.push(shared);
+            search.again(gun, listener, true);
+        }
+        let late = &seen[4..];
+        let (low, high) = late
+            .iter()
+            .fold((f32::MAX, 0.0f32), |(l, h), x| (l.min(*x), h.max(*x)));
+        assert!(high / low < 1.2, "{seen:?}");
+    }
+}

@@ -17,4 +17,5 @@ mod pace;
 pub mod rng;
 pub mod room;
 pub mod scene;
+pub mod search;
 pub mod shockwave;

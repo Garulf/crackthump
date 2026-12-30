@@ -242,35 +242,6 @@ pub fn meet<const OURS: usize, const THEIRS: usize>(
     best.map(|(_, point)| point)
 }
 
-/// The share of all level directions that lead somewhere, by [`Outlook`]
-/// directions of which some do. `leads` tells it for one between two, while it
-/// can, and so finds how far an opening reaches.
-pub fn share<const WAYS: usize, E>(
-    reached: [bool; WAYS],
-    mut leads: impl FnMut(f32) -> Result<Option<bool>, E>,
-) -> Result<f32, E> {
-    const HALVINGS: usize = 3;
-    let mut sum = 0.0;
-    for (i, here) in reached.into_iter().enumerate() {
-        if here == reached[(i + 1) % WAYS] {
-            sum += if here { 1.0 } else { 0.0 };
-            continue;
-        }
-        let (mut same, mut other) = (0.0, 1.0);
-        for _ in 0..HALVINGS {
-            let half = 0.5 * (same + other);
-            match leads(i as f32 + half)? {
-                Some(leads) if leads == here => same = half,
-                Some(_) => other = half,
-                None => break,
-            }
-        }
-        let edge = 0.5 * (same + other);
-        sum += if here { edge } else { 1.0 - edge };
-    }
-    Ok(sum / WAYS as f32)
-}
-
 /// For a gun that shines on nothing the listener sees: a place the listener
 /// sees, and where the level directions from there enter the gun's view. Sound
 /// of the gun gets there by those of them that nothing stands in.
@@ -517,59 +488,6 @@ mod tests {
             clear: [2.0; LEVEL],
         };
         assert!(meet(&closed([0.0; 3]), &closed([5.0, 1.0, 0.0])).is_none());
-    }
-
-    /// Two rooms, 10 m each way, and a door a metre wide between them.
-    fn next_door(from: Vec3, way: Vec3) -> f32 {
-        const DOOR: f32 = 0.5;
-        let to = |at: f32, axis: usize| {
-            let far = (at - from[axis]) / way[axis];
-            if far > 1e-4 { far } else { f32::MAX }
-        };
-        let shut = to(0.0, 0);
-        let shut = if (from[1] + shut * way[1]).abs() < DOOR {
-            f32::MAX
-        } else {
-            shut
-        };
-        [to(-10.0, 0), to(10.0, 0), to(-5.0, 1), to(5.0, 1), shut]
-            .into_iter()
-            .fold(f32::MAX, f32::min)
-    }
-
-    /// Of the gun's directions, those that go through the door count, and those
-    /// to the strip of its own wall that the listener sees. However it stands,
-    /// the door is found, and a step of 2 cm changes little.
-    #[test]
-    fn a_door_is_as_wide_from_wherever_it_is_seen() {
-        const WAYS: usize = 32;
-        let listener = [5.0, 3.0, 0.0];
-        let leads = |gun: Vec3, way: Vec3| {
-            let end = along(gun, way, next_door(gun, way) - 0.15);
-            let to = sub(end, listener);
-            next_door(listener, unit(to)) > length(to)
-        };
-        let shared = |gun: Vec3, turned: f32| {
-            let outlook = Outlook {
-                from: gun,
-                turned,
-                clear: [0.0; WAYS],
-            };
-            let reached = std::array::from_fn(|i| leads(gun, outlook.way(i as f32)));
-            let look = |i: f32| Ok::<_, ()>(Some(leads(gun, outlook.way(i))));
-            share::<WAYS, ()>(reached, look).unwrap()
-        };
-        let db = |a: f32, b: f32| 10.0 * (a / b).log10();
-        for i in 0..400 {
-            let gun = [-5.0, i as f32 * 0.02 - 4.0, 0.0];
-            let fine: usize = (0..4096)
-                .map(|i| usize::from(leads(gun, level(0, i as f32 / 256.0))))
-                .sum();
-            let exact = fine as f32 / 4096.0;
-            let (here, there) = (shared(gun, 0.3), shared([-5.0, gun[1] + 0.02, 0.0], 0.3));
-            assert!(db(here, exact).abs() < 2.0, "{gun:?}: {here} for {exact}");
-            assert!(db(here, there).abs() < 2.0, "{gun:?}: {here}, then {there}");
-        }
     }
 
     /// Three rooms in a row, 6 m wide each: the listener's, one between and the
