@@ -11,8 +11,9 @@ const WIDER: f32 = 1.25;
 const FIRST: f32 = 1.0;
 const RINGS: usize = 22;
 const SPOKES: usize = 24;
-/// How finely what the listener sees of each spoke is told.
-const FINER: usize = 4;
+/// How finely what the listener sees of each spoke is told: a passage 4 m wide
+/// has to be seen down to its end.
+const FINER: usize = 32;
 /// How many ways round them the listener looks to see how far the place goes.
 const ROUND: usize = SPOKES * FINER;
 /// Below the listener, level with them and above.
@@ -305,6 +306,29 @@ mod tests {
         assert!((0.6..1.5).contains(&inside), "{inside}");
         assert!(just_out < 0.12, "{just_out}");
         assert!(far_out < 0.6 * just_out, "{just_out} {far_out}");
+    }
+
+    /// Down a narrow tunnel no step to the side changes how a far gun rings.
+    #[test]
+    fn a_narrow_passage_is_seen_down_to_its_end() {
+        let part = |aside: f32| {
+            let walls = [
+                Some(2.0 - aside),
+                Some(2.0 + aside),
+                None,
+                None,
+                Some(0.7),
+                Some(1.6),
+            ];
+            let around = boxed([0.0; 3], walls, Material::Concrete, Material::Concrete);
+            let (_, map) = Room::and_map(&around, &View::of(&around));
+            map.at([-aside, 80.0, 0.0], 0.4, |_| 1.0).unwrap().0
+        };
+        let parts = [0.0, 0.1, 0.2, 0.3, 0.4].map(part);
+        for two in parts.windows(2) {
+            let step = 10.0 * (two[1] / two[0]).log10();
+            assert!(step.abs() < 2.0, "{parts:?}");
+        }
     }
 
     /// At the open end of a passage what goes out by it is lost: late as it is,
