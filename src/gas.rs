@@ -42,10 +42,11 @@ const AFTERBURN: f64 = 1.0e-3;
 /// hole.
 const FRAYED: f64 = 0.07;
 /// The share of the rest that gets past baffles shaped to turn it aside. The
-/// one number here fitted to a suppressor: it puts what a .22 can takes out
-/// of each octave from 500 Hz to 8 kHz between the figures measured with slow
-/// and with fast ammunition (Murphy and others, 2018, figure 4).
-const PAST_BAFFLES: f64 = 0.9;
+/// one number here fitted to suppressors: it puts the peak beside two .22s, a
+/// .223 and a .308 within 3 dB of what was measured there, and what a .22 can
+/// takes out of each octave from 500 Hz to 8 kHz between the figures for slow
+/// and for fast ammunition (Murphy and others, 2018).
+const PAST_BAFFLES: f64 = 0.86;
 const OXYGEN_SHARE: f64 = 0.232;
 
 /// A suppressor: a tube of chambers parted by baffles.

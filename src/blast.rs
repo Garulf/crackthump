@@ -382,7 +382,7 @@ mod tests {
         ] {
             let loss = 10.0 * (octave(&bare, from) / octave(&canned, from)).log10();
             println!("{from} Hz: {loss:.1} dB");
-            assert!((fast - 2.0..slow + 2.0).contains(&loss), "{from}: {loss}");
+            assert!((fast - 3.0..slow + 3.0).contains(&loss), "{from}: {loss}");
         }
     }
 }

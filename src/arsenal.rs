@@ -86,10 +86,10 @@ guns! {
     "Heckler & Koch MP5K" LUGER9 115.0 mm Bare Cycling(900.0), 0.55 kg over 75.0 mm in 2.10 kg 280.0 mm;
     "MAC-10" ACP45 146.0 mm Bare Cycling(1150.0), 0.62 kg over 60.0 mm in 2.84 kg 269.0 mm;
     "Intratec TEC-9" LUGER9 127.0 mm Bare Slide, 0.45 kg over 80.0 mm in 1.23 kg 240.0 mm;
-    "Brügger & Thomet MP9" LUGER9 130.0 mm Bare Cycling(900.0), 0.40 kg over 60.0 mm in 1.40 kg 260.0 mm;
+    "Brügger & Thomet MP9" LUGER9 130.0 mm Bare Cycling(1100.0), 0.40 kg over 60.0 mm in 1.40 kg 260.0 mm;
     "Brügger & Thomet APC9K" LUGER9 110.0 mm Bare Cycling(1080.0), 0.55 kg over 65.0 mm in 2.20 kg 250.0 mm;
     "Uzi" LUGER9 260.0 mm Bare Cycling(600.0), 0.72 kg over 100.0 mm in 3.50 kg 300.0 mm;
-    "FN P90" FN57 263.0 mm FlashHider Cycling(900.0), 0.38 kg over 90.0 mm in 2.60 kg 350.0 mm;
+    "FN P90" FN57 264.0 mm FlashHider Cycling(900.0), 0.38 kg over 90.0 mm in 2.60 kg 350.0 mm;
 
     "Remington 870" GAUGE12 470.0 mm Bare Manual, 0.0 kg over 0.0 mm in 3.20 kg 240.0 mm;
     "Remington 870, 14 inch" GAUGE12 356.0 mm Bare Manual, 0.0 kg over 0.0 mm in 2.80 kg 240.0 mm;
