@@ -38,7 +38,7 @@ pub fn weighed<const N: usize>(near: &[f32; N], taps: &[f32; N]) -> f32 {
     const LANES: usize = 4;
     const { assert!(N.is_multiple_of(LANES)) }
     let mut sums = [0.0f32; LANES];
-    for (near, taps) in near.chunks_exact(LANES).zip(taps.chunks_exact(LANES)) {
+    for (near, taps) in (near.as_chunks::<LANES>().0.iter()).zip(taps.as_chunks::<LANES>().0) {
         for ((sum, x), tap) in sums.iter_mut().zip(near).zip(taps) {
             *sum += x * tap;
         }

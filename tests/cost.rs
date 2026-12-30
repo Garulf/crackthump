@@ -106,7 +106,7 @@ fn a_firefight() {
 }
 
 /// Twenty rifles in full automatic, in the street and then all behind the walls of
-/// eight rooms, at the paces of the title's slow motion and focus mode.
+/// eight rooms, at the paces of slow motion and focus mode.
 #[test]
 #[ignore = "a benchmark"]
 fn twenty_rifles_at_once() {

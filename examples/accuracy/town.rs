@@ -85,7 +85,7 @@ impl Town {
         })
     }
 
-    /// As the title's rays tell it, seen from the listener.
+    /// As a game's rays tell it, seen from the listener.
     pub fn around(&self, ear: Vec3) -> Surroundings {
         let seen = |i| {
             let hit = self.cast(ear, direction(i))?;
