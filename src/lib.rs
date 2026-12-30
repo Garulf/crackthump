@@ -21,3 +21,4 @@ pub mod room;
 pub mod scene;
 pub mod search;
 pub mod shockwave;
+mod taps;

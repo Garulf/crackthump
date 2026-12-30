@@ -14,6 +14,7 @@ use crate::ears::Ears;
 use crate::head::{self, EachEar};
 use crate::pace::{FINER, Pace};
 use crate::room::{RINGS_AFTER, Room};
+use crate::taps::Taps;
 
 /// Frames a second played; waves are kept at twice this.
 pub const OUTPUT_RATE: u32 = 48_000;
@@ -304,7 +305,7 @@ static OURS: LazyLock<Crossover> = LazyLock::new(|| Crossover::at(f64::from(OUTP
 static FINE: LazyLock<Crossover> =
     LazyLock::new(|| Crossover::at(FINER as f64 * f64::from(OUTPUT_RATE)));
 /// Below this pace a wave holds enough that the world's frames cannot.
-const SLOW: f32 = 0.7;
+const SLOW: f32 = 0.8;
 
 fn crossover(is_fine: bool) -> &'static Crossover {
     if is_fine { &FINE } else { &OURS }
@@ -532,9 +533,11 @@ impl Mixer {
     /// Takes up what arrives before `end`; when that is too much, instead of
     /// the faintest.
     fn take_up(&mut self, end: u64) {
+        /// The first frames made of a wave are from before it.
+        const AHEAD: f64 = (NEAR / 2) as f64 / PER_FRAME as f64;
         let strongest = (self.playing.iter().map(Playing::drowns)).fold(0.0, f32::max);
         while let Some(first) = self.coming.peek()
-            && first.0.voice.at < end as f64
+            && first.0.voice.at < end as f64 + AHEAD
         {
             let Some(Coming(mut faintest)) = self.coming.pop() else {
                 break;
@@ -721,9 +724,7 @@ impl Playing {
     }
 
     fn add(&mut self, now: u64, crossover: &Crossover, block: &mut [[f32; 2]], send: &mut [f32]) {
-        if (now + block.len() as u64) as f64 <= self.voice.at {
-            return;
-        }
+        const STEP: usize = PER_FRAME as usize;
         let begin = (now as f64 - self.voice.at) as f32 * PER_FRAME;
         let wave = &self.voice.wave[..];
         let bands = &mut self.bands;
@@ -732,13 +733,13 @@ impl Playing {
                 let pace = self.pace.unwrap_or(1.0);
                 for (ear, (late, gains)) in self.ears.into_iter().enumerate() {
                     let begin = begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
-                    read(wave, begin, block.len(), |i, x| {
+                    read(wave, begin, STEP, block.len(), &HALVED, |i, x| {
                         block[i][ear] += crossover.weigh(&mut bands[ear], x, gains);
                     });
                 }
             }
             Destination::Place(gains) | Destination::Beyond { gains, .. } => {
-                read(wave, begin, block.len(), |i, x| {
+                read(wave, begin, STEP, block.len(), &HALVED, |i, x| {
                     send[i] += crossover.weigh(&mut bands[0], x, gains)
                 });
             }
@@ -754,67 +755,50 @@ impl Playing {
         let pace = self.pace.unwrap_or(1.0);
         for (ear, (late, gains)) in self.ears.into_iter().enumerate() {
             let begin = begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
-            read_all(&self.voice.wave, begin, fine.len(), |i, x| {
+            read(&self.voice.wave, begin, 1, fine.len(), &WHOLE, |i, x| {
                 fine[i][ear] += crossover.weigh(&mut self.bands[ear], x, gains);
             });
         }
     }
 }
 
-/// Hands `count` samples of `wave` from `begin` on to `each`; between two of
-/// them it goes by the curve through the nearest four.
-fn read_all(wave: &[f32], begin: f32, count: usize, mut each: impl FnMut(usize, f32)) {
-    let whole = begin.floor();
-    let t = begin - whole;
-    let first = whole as i64 - 1;
-    if first + count as i64 + 4 < 0 || first > wave.len() as i64 {
-        return;
-    }
-    let at = |i: i64| {
-        let i = usize::try_from(i).ok();
-        i.and_then(|i| wave.get(i)).copied().unwrap_or(0.0)
-    };
-    let taps = [
-        -t * (t - 1.0) * (t - 2.0) / 6.0,
-        (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0,
-        -(t + 1.0) * t * (t - 2.0) / 2.0,
-        (t + 1.0) * t * (t - 1.0) / 6.0,
-    ];
-    for i in 0..count {
-        let k = first + i as i64;
-        each(i, (0..4).map(|n| taps[n] * at(k + n as i64)).sum());
-    }
-}
+/// Samples of a wave that a frame is made of.
+const NEAR: usize = 12;
+type Near = Taps<NEAR>;
 
-/// Hands `frames` frames of `wave` from sample `begin` on to `each`, with
-/// what lies between the frames averaged in so that it doesn't alias.
-fn read(wave: &[f32], begin: f32, frames: usize, mut each: impl FnMut(usize, f32)) {
+/// Reads a wave at its own rate.
+static WHOLE: LazyLock<Near> = LazyLock::new(|| Taps::new(1.0));
+/// Reads it [`PER_FRAME`] samples a frame, without what would fold back.
+static HALVED: LazyLock<Near> = LazyLock::new(|| Taps::new(0.55));
+
+/// Hands `count` values of `wave` from the sample `begin` on to `each`, every
+/// `step` samples one.
+fn read(
+    wave: &[f32],
+    begin: f32,
+    step: usize,
+    count: usize,
+    taps: &Near,
+    mut each: impl FnMut(usize, f32),
+) {
     let whole = begin.floor();
-    let part = begin - whole;
-    let at = |i: i64| {
-        usize::try_from(i)
-            .ok()
-            .and_then(|i| wave.get(i))
-            .copied()
-            .unwrap_or(0.0)
-    };
-    let first = whole as i64;
-    let last = first + 2 * frames as i64 + 2;
-    if last < 0 || first - 2 > wave.len() as i64 {
+    let first = whole as i64 - Near::BEFORE as i64;
+    if first + ((step * count + NEAR) as i64) < 0 || first > wave.len() as i64 {
         return;
     }
-    let taps = [
-        0.25 * (1.0 - part),
-        0.5 - 0.25 * part,
-        0.25 + 0.25 * part,
-        0.25 * part,
-    ];
-    for i in 0..frames {
-        let k = first + 2 * i as i64 - 1;
-        each(
-            i,
-            taps[0] * at(k) + taps[1] * at(k + 1) + taps[2] * at(k + 2) + taps[3] * at(k + 3),
-        );
+    let taps = taps.at(begin - whole);
+    let at = |k: i64| {
+        let k = usize::try_from(k).ok();
+        k.and_then(|k| wave.get(k)).copied().unwrap_or(0.0)
+    };
+    for i in 0..count {
+        let k = first + (step * i) as i64;
+        let near = usize::try_from(k).ok().and_then(|k| wave.get(k..k + NEAR));
+        let value = match near {
+            Some(near) => near.iter().zip(&taps).map(|(x, tap)| x * tap).sum(),
+            None => (k..).zip(&taps).map(|(k, tap)| at(k) * tap).sum(),
+        };
+        each(i, value);
     }
 }
 
@@ -1186,6 +1170,56 @@ mod tests {
         assert!((peak(1) - peak(0)).abs_diff(24) <= 1);
         assert!(mixer.is_silent());
         assert_eq!(mixer.spent.len(), 1);
+    }
+
+    /// How much of a tone in the world is heard at `pace`, dB.
+    fn heard_of(hz: f32, pace: f32) -> f32 {
+        let mut mixer = Mixer::microphone();
+        mixer.set_pace(pace);
+        mixer.render(&mut vec![[0.0; 2]; 9_600]);
+        let turn = std::f32::consts::TAU * hz / (PER_FRAME * OUTPUT_RATE as f32);
+        mixer.play(Voice {
+            wave: (0..19_200)
+                .map(|i| (turn * i as f32).sin())
+                .collect::<Vec<f32>>()
+                .into(),
+            at: mixer.now() as f64 + 0.3,
+            into: Destination::Ears([(0.0, [1.0; 3]); 2]),
+        });
+        let mut out = vec![[0.0; 2]; (9_600.0 / pace) as usize];
+        mixer.render(&mut out);
+        let middle = &out[out.len() / 4..out.len() * 3 / 4];
+        let power = middle.iter().map(|x| x[0] * x[0]).sum::<f32>() / middle.len() as f32;
+        10.0 * (2.0 * power).max(1e-9).log10()
+    }
+
+    #[test]
+    fn every_tone_within_hearing_comes_through_at_every_pace() {
+        for pace in [1.0, 0.9, 0.81, 0.79, 0.6, 0.45, 0.33, 0.155] {
+            for heard in [1_000.0, 4_000.0, 8_000.0, 12_000.0, 16_000.0] {
+                // What a wave holds ends at 48 kHz.
+                let hz = heard / pace;
+                if hz < 36_000.0 {
+                    let level = heard_of(hz, pace);
+                    let most = if heard > 12_000.0 { 1.3 } else { 0.5 };
+                    assert!(level.abs() < most, "{heard} Hz at {pace}: {level} dB");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_beyond_hearing_does_not_fold_back() {
+        for (pace, hz) in [
+            (1.0, 33_000.0),
+            (1.0, 40_000.0),
+            (0.81, 40_000.0),
+            (0.79, 40_000.0),
+            (0.6, 46_500.0),
+        ] {
+            let level = heard_of(hz, pace);
+            assert!(level < -17.0, "{hz} Hz at {pace}: {level} dB");
+        }
     }
 
     #[test]

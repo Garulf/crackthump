@@ -4,12 +4,14 @@
 //! do comes after this.
 
 use crate::mixer::OUTPUT_RATE;
+use crate::taps::Taps;
 
 /// Frames that a value between two of them is made of.
 const TAPS: usize = 32;
-const STEPS: usize = 128;
 /// How many frames of what is made finer go into one of the world's.
 pub const FINER: usize = 2;
+/// How many ways there are to take from the finer frames what is too high.
+const LOWERED: usize = 9;
 /// How much later everything comes out than it went in, frames of the world.
 #[cfg(test)]
 pub const DELAY: usize = TAPS / 2 + 1;
@@ -63,10 +65,10 @@ pub struct Pace {
     without_fine: usize,
     /// Where each frame lies, from the plan to the playing of it.
     places: Vec<(usize, f32)>,
-    between: Vec<[f32; TAPS]>,
-    /// The same for the fine frames, without what is too high for the output
-    /// at the full pace.
-    lowered: Vec<[f32; TAPS]>,
+    between: Taps<TAPS>,
+    /// The same for the fine frames, from without what is too high for the output
+    /// at the full pace to with all that is in them.
+    lowered: [Taps<TAPS>; LOWERED],
 }
 
 impl Pace {
@@ -84,12 +86,11 @@ impl Pace {
             fine: vec![[0.0; 2]; FINER * (TAPS + block)],
             without_fine: TAPS,
             places: Vec::with_capacity(MOST),
-            between: (0..=STEPS)
-                .map(|i| weights(i as f64 / STEPS as f64, 1.0))
-                .collect(),
-            lowered: (0..=STEPS)
-                .map(|i| weights(i as f64 / STEPS as f64, 1.0 / FINER as f64))
-                .collect(),
+            between: Taps::new(1.0),
+            lowered: std::array::from_fn(|i| {
+                let all = i as f64 / (LOWERED - 1) as f64;
+                Taps::new(all + (1.0 - all) / FINER as f64)
+            }),
         }
     }
 
@@ -162,7 +163,10 @@ impl Pace {
             }
         }
         // At 1 / FINER of the full pace all that is in them can be heard.
-        let lowered = 1.0 - (1.0 / self.glide.now - 1.0).clamp(0.0, 1.0);
+        let finer = FINER as f32;
+        let all = (1.0 / self.glide.now - 1.0).clamp(0.0, finer - 1.0) / (finer - 1.0);
+        let way = all * (LOWERED - 1) as f32;
+        let (row, on) = (way as usize, way.fract());
         for (out, &(at, part)) in out.iter_mut().zip(&self.places) {
             *out = if part == 0.0 {
                 self.kept[at]
@@ -170,17 +174,17 @@ impl Pace {
                 weighed(&self.kept, at, part, &self.between)
             };
             if has_fine {
-                let place = part * FINER as f32;
+                let place = part * finer;
                 let (at, part) = (FINER * at + place as usize, place.fract());
-                let mut add = |share: f32, table| {
+                let mut add = |share: f32, row: usize| {
                     if share > 0.0 {
-                        let x = weighed(&self.fine, at, part, table);
+                        let x = weighed(&self.fine, at, part, &self.lowered[row]);
                         out[0] += share * x[0];
                         out[1] += share * x[1];
                     }
                 };
-                add(1.0 - lowered, &self.between);
-                add(lowered, &self.lowered);
+                add(1.0 - on, row);
+                add(on, row + 1);
             }
             if self.is_held || self.heard < 1.0 {
                 let step = if self.is_held { -FADE } else { FADE };
@@ -196,38 +200,14 @@ impl Pace {
 }
 
 /// The value at `part` of the way from the frame `at` to the next.
-fn weighed(kept: &[[f32; 2]], at: usize, part: f32, table: &[[f32; TAPS]]) -> [f32; 2] {
-    let near = &kept[at + 1 - TAPS / 2..=at + TAPS / 2];
-    let step = part * STEPS as f32;
-    let (row, on) = (step as usize, step.fract());
+fn weighed(kept: &[[f32; 2]], at: usize, part: f32, taps: &Taps<TAPS>) -> [f32; 2] {
+    let near = &kept[at - Taps::<TAPS>::BEFORE..][..TAPS];
     let mut sum = [0.0f32; 2];
-    for ((x, a), b) in near
-        .iter()
-        .zip(&table[row])
-        .zip(&table[(row + 1).min(STEPS)])
-    {
-        let weight = a + on * (b - a);
+    for (x, weight) in near.iter().zip(taps.at(part)) {
         sum[0] += weight * x[0];
         sum[1] += weight * x[1];
     }
     sum
-}
-
-/// What gives a wave's value at `part` of the way between the middle two of
-/// [`TAPS`] frames: a windowed sinc. Only what is below `highest` of all that
-/// the frames can hold gets through.
-fn weights(part: f64, highest: f64) -> [f32; TAPS] {
-    use std::f64::consts::PI;
-    let weights: [f64; TAPS] = std::array::from_fn(|i| {
-        let away = part - (i as f64 - (TAPS / 2 - 1) as f64);
-        if away.abs() < 1e-9 {
-            return 1.0;
-        }
-        let window = (PI * away / (TAPS + 1) as f64).cos().powi(2);
-        (PI * highest * away).sin() / (PI * highest * away) * window
-    });
-    let sum: f64 = weights.iter().sum();
-    weights.map(|w| (w / sum) as f32)
 }
 
 #[cfg(test)]
