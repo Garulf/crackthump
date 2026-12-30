@@ -474,25 +474,29 @@ impl Site {
 }
 
 impl Site {
-    /// The front that `gate`, seen from the gun, is in, and until when nothing
-    /// comes back to it from the other end of the place.
-    fn front(&self, gate: Vec3) -> Option<Front> {
+    /// The front that `gate` is in, for sound that sets out `from` somewhere in
+    /// the place.
+    fn front(&self, gate: Vec3, from: Vec3) -> Option<Front<'_>> {
         /// So near a wall the gate is in it, m.
         const IN_IT: f32 = 1.0;
+        let [gate, from] = [gate, from].map(|at| sub(at, self.view.middle));
         let upright = || self.view.planes.iter().filter(|p| p.normal[2].abs() < 0.5);
         let off = |p: &room::Plane| (dot(p.normal, gate) - p.offset).abs();
         let wall = upright()
-            .filter(|p| dot(p.normal, gate) < 0.0 && off(p) < IN_IT)
+            .filter(|p| p.offset < 0.0 && off(p) < IN_IT)
             .min_by(|a, b| off(a).total_cmp(&off(b)))?;
-        let clear = self.around.clear(wall.normal);
-        let behind = upright()
+        let behind = |p: &room::Plane| dot(p.normal, from) - p.offset;
+        let opposite = upright()
             .filter(|p| dot(p.normal, wall.normal) < -0.5)
-            .map(|p| -p.offset)
-            .fold(clear, f32::min);
-        let depth = -dot(wall.normal, gate);
-        let returns = (behind < crate::acoustics::REACH)
-            .then(|| (2.0 * behind + depth) / air::SOUND_SPEED as f32);
+            .min_by(|a, b| behind(a).total_cmp(&behind(b)));
+        let clear = self.around.clear(wall.normal);
+        let nearest = opposite.map_or(clear, |p| clear.min(behind(p)));
+        let depth = dot(wall.normal, sub(from, gate));
+        let returns = (nearest < crate::acoustics::REACH)
+            .then(|| (2.0 * nearest + depth) / air::SOUND_SPEED as f32);
         Some(Front {
+            wall,
+            opposite,
             depth,
             returns: returns.unwrap_or(f32::INFINITY),
         })
@@ -514,10 +518,12 @@ impl Site {
 }
 
 /// The wall of a place that sound leaves it by.
-struct Front {
-    /// How far from the gun it is, m.
+struct Front<'a> {
+    wall: &'a room::Plane,
+    opposite: Option<&'a room::Plane>,
+    /// How far from where the sound sets out it is, m.
     depth: f32,
-    /// How long after the shot the wall over against it has sent sound here, s.
+    /// How long after that sound comes here from the other end of the place, s.
     returns: f32,
 }
 
@@ -633,8 +639,15 @@ pub fn compose(
     let is_in = matches!(between, Between::Nothing | Between::Edges(_));
     // How strongly the place rings by then, against by a shot beside the
     // listener that sounded alike all round, where that would be `as_near`.
+    let leaves_again = match &ours {
+        WayIn::Through(door) => door.lets_out_again(site),
+        _ => None,
+    };
     let spread = |after: f32, as_near: f32| match site.spread.at(off, after, leaning) {
-        _ if !is_in => 1.0,
+        _ if !is_in => match leaves_again {
+            Some((when, part)) if after >= when => 1.0 - part,
+            _ => 1.0,
+        },
         Some((part, sure)) => as_near + sure * (part - as_near),
         None => as_near,
     };
@@ -826,6 +839,45 @@ impl Door {
             listener,
             side: Side::Gun,
         })
+    }
+
+    /// A shot from outside comes in as a beam, and the wall over against the door
+    /// throws part of it out there again: how long after it came in, s, and how
+    /// much of the energy.
+    fn lets_out_again(&self, site: &Site) -> Option<(f32, f32)> {
+        /// Walls that face each other, by the cosine.
+        const FACING: f32 = -0.999;
+        let Front { wall, opposite, .. } = site.front(self.at, self.at)?;
+        let mirror = opposite.filter(|p| dot(p.normal, wall.normal) < FACING)?;
+        let at = sub(self.at, site.view.middle);
+        let there_and_back = 2.0 * (dot(mirror.normal, at) - mirror.offset);
+        let came = sub(self.at, self.gun);
+        let outside = dot(came, wall.normal);
+        if outside <= 0.0 || there_and_back <= 0.0 {
+            return None;
+        }
+        // By then the beam has gone on aside and grown wider.
+        let gone_on = there_and_back / outside;
+        let in_the_door = |came: f32, [from, to]: [f32; 2], [low, high]: [f32; 2]| {
+            let beam = [from, to].map(|edge| came * gone_on + edge * (1.0 + gone_on));
+            (beam[1].min(high) - beam[0].max(low)).max(0.0) / (beam[1] - beam[0]).max(1e-6)
+        };
+        let half = 0.5 * self.wide * length(came) / outside;
+        let across = [-half, half];
+        let along_the_wall = came[1] * wall.normal[0] - came[0] * wall.normal[1];
+        let part_across = in_the_door(along_the_wall, across, across);
+        let [below, above] = [0, 1].map(|i| self.tall[i].unwrap_or(TALL[i]));
+        let upright = [-below, above];
+        // Off the floor and the roof it comes out as by a door mirrored in them.
+        let mirrored = (site.view.planes.iter())
+            .filter(|p| p.normal[2].abs() > -FACING)
+            .map(|p| {
+                let twice = 2.0 * (p.offset * p.normal[2] - at[2]);
+                (1.0 - p.scatter) * in_the_door(came[2], upright, [twice - above, twice + below])
+            });
+        let part_upright = in_the_door(came[2], upright, upright) + mirrored.sum::<f32>();
+        let part = (1.0 - mirror.scatter) * part_across * part_upright.min(1.0);
+        Some((there_and_back / air::SOUND_SPEED as f32, part))
     }
 }
 
@@ -1278,16 +1330,14 @@ fn ringing_out(
             },
         });
     };
-    let gate = sub(
-        along(listener.position, mouth.from, mouth.outside),
-        shot.muzzle,
-    );
+    let gate = along(listener.position, mouth.from, mouth.outside);
     let front = (mouth.inside > 0.0 && mouth.wide > 0.0)
-        .then(|| site.front(gate))
+        .then(|| site.front(gate, shot.muzzle))
         .flatten();
     let blast = |after: f32, set_out: Option<[f32; 6]>| match (&front, set_out) {
         (Some(front), _) if after < front.returns => {
-            leaves_open_ends(front.depth, after, leaning(unit(gate)).powi(2))
+            let ahead = leaning(unit(sub(gate, shot.muzzle)));
+            leaves_open_ends(front.depth, after, ahead.powi(2))
         }
         (_, Some(shares)) => set_out_towards(shares, leaning),
         (_, None) => 1.0,
@@ -2219,18 +2269,18 @@ mod tests {
             )
         };
         let gate = [3.0, -24.0, 0.0];
-        let front = |around| Site::new(around).front(gate);
         for (back, metres) in [
             (None, f32::INFINITY),
             (Some(290.0), 604.0),
             (Some(30.0), 84.0),
         ] {
-            let front = front(hangar(back)).unwrap();
+            let site = Site::new(hangar(back));
+            let front = site.front(gate, [0.0; 3]).unwrap();
             assert!((front.depth - 24.0).abs() < 0.5, "{}", front.depth);
             let sound = front.returns * air::SOUND_SPEED as f32;
             assert!(sound >= 0.97 * metres && sound <= 1.03 * metres, "{sound}");
         }
-        assert!(field().front(gate).is_none());
+        assert!(field().front(gate, [0.0; 3]).is_none());
 
         // Straight behind the gun there is a window in the back wall.
         let mut around = hangar(Some(9.0));
@@ -2238,8 +2288,38 @@ mod tests {
             .max_by(|a, b| direction(*a)[1].total_cmp(&direction(*b)[1]))
             .unwrap();
         around.hits[behind] = None;
-        let returns = front(around).unwrap().returns * air::SOUND_SPEED as f32;
+        let site = Site::new(around);
+        let returns = site.front(gate, [0.0; 3]).unwrap().returns * air::SOUND_SPEED as f32;
         assert!((returns - 42.0).abs() < 2.0, "{returns}");
+    }
+
+    #[test]
+    fn a_shot_before_a_door_leaves_by_it_again_and_one_beside_it_stays_in() {
+        let office = Site::new(boxed(
+            [0.0; 3],
+            [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some),
+            Material::Plaster,
+            Material::Concrete,
+        ));
+        let leaves = |gun| {
+            let door = Door {
+                at: [0.0, -4.0, 0.0],
+                wide: 1.2,
+                tall: [Some(1.6), Some(0.6)],
+                gun,
+                listener: [0.0; 3],
+                side: Side::Either,
+            };
+            door.lets_out_again(&office).unwrap()
+        };
+        let (when, near) = leaves([0.0, -10.0, 0.0]);
+        assert!((when - 14.0 / 343.0).abs() < 0.003, "{when}");
+        let far = leaves([0.0, -34.0, 0.0]).1;
+        let aside = leaves([12.0, -10.0, 0.0]).1;
+        // At the door again the beam is 10/3 as wide and as high, floor included.
+        assert!((0.12..0.18).contains(&near), "{near}");
+        assert!(far > 3.0 * near, "{near} {far}");
+        assert!(aside < 0.01, "{aside}");
     }
 
     #[test]
