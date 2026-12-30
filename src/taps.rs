@@ -31,6 +31,21 @@ impl<const N: usize> Taps<N> {
     }
 }
 
+/// The sum of `near`, each as it weighs, in lanes that the processor can take at
+/// once. `N` is a multiple of four.
+#[inline]
+pub fn weighed<const N: usize>(near: &[f32; N], taps: &[f32; N]) -> f32 {
+    const LANES: usize = 4;
+    const { assert!(N.is_multiple_of(LANES)) }
+    let mut sums = [0.0f32; LANES];
+    for (near, taps) in near.chunks_exact(LANES).zip(taps.chunks_exact(LANES)) {
+        for ((sum, x), tap) in sums.iter_mut().zip(near).zip(taps) {
+            *sum += x * tap;
+        }
+    }
+    (sums[0] + sums[1]) + (sums[2] + sums[3])
+}
+
 fn weights<const N: usize>(part: f64, highest: f64) -> [f32; N] {
     use std::f64::consts::PI;
     let weights: [f64; N] = std::array::from_fn(|i| {

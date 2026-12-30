@@ -8,6 +8,7 @@
 //! blast is over, so that the wave comes out smaller but in its own shape.
 
 use crate::mixer::OUTPUT_RATE;
+use crate::taps::weighed;
 
 const RATE: f32 = OUTPUT_RATE as f32;
 /// How long the gain takes to come down, frames.
@@ -169,11 +170,13 @@ impl Late {
     fn peak(&self, between: &[[f32; TAPS]; BETWEEN]) -> f32 {
         let mut peak = 0.0f32;
         for ear in &self.ears {
-            let last = &ear[self.newest + Self::KEPT + 1 - TAPS..=self.newest + Self::KEPT];
+            let newest = self.newest + Self::KEPT;
+            let Some(last) = ear[newest + 1 - TAPS..=newest].first_chunk() else {
+                continue;
+            };
             peak = peak.max(last[TAPS / 2 - 1].abs()).max(last[TAPS / 2].abs());
             for taps in between {
-                let x: f32 = taps.iter().zip(last).map(|(t, x)| t * x).sum();
-                peak = peak.max(x.abs());
+                peak = peak.max(weighed(last, taps).abs());
             }
         }
         peak

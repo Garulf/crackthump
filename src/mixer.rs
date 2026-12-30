@@ -747,11 +747,13 @@ impl Playing {
         else {
             return;
         };
-        let begin = self.begin(now);
-        let count = send.len();
-        read(&self.voice.wave, begin, STEP, count, &HALVED, |i, x| {
-            send[i] += crossover.weigh(&mut self.bands[0], x, gains)
-        });
+        let mut heard = [0.0; BLOCK];
+        let heard = &mut heard[..send.len()];
+        if read::<STEP>(&self.voice.wave, self.begin(now), &HALVED, [1.0; 2], heard) {
+            for (send, x) in send.iter_mut().zip(heard) {
+                *send += crossover.weigh(&mut self.bands[0], *x, gains);
+            }
+        }
     }
 
     /// What comes to the ears, in `block` or in [`FINER`] frames for each of the
@@ -761,39 +763,39 @@ impl Playing {
         /// The ears move by no less, frames.
         const LEAST: f32 = 0.25;
         let begin = self.begin(now);
-        let (step, taps) = if self.is_fine {
-            (1, &WHOLE)
-        } else {
-            (STEP, &HALVED)
-        };
         let crossover = crossover(self.is_fine);
         let was = self.pace.unwrap_or(pace);
         let latest = self.ears[0].0.max(self.ears[1].0);
         let moves = (pace - was).abs() * latest * OUTPUT_RATE as f32 > LEAST;
-        let long = block.len() as f32;
-        for (ear, (late, gains)) in self.ears.into_iter().enumerate() {
-            let begin = |pace: f32| begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
-            let mut heard = [0.0; FINER * BLOCK];
-            let heard = &mut heard[..block.len()];
-            let wave = &self.voice.wave;
-            let is_there = if moves {
-                let old = read(wave, begin(was), step, block.len(), taps, |i, x| {
-                    heard[i] = (1.0 - i as f32 / long) * x
-                });
-                let new = read(wave, begin(pace), step, block.len(), taps, |i, x| {
-                    heard[i] += i as f32 / long * x
-                });
-                old || new
-            } else {
-                read(wave, begin(was), step, block.len(), taps, |i, x| {
-                    heard[i] = x
-                })
+        let mut heard = [[0.0; FINER * BLOCK]; 2];
+        let mut is_there = false;
+        for ((late, _), heard) in self.ears.iter().zip(&mut heard) {
+            let mut read = |pace: f32, share: [f32; 2]| {
+                let begin = begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
+                let (wave, heard) = (&self.voice.wave, &mut heard[..block.len()]);
+                is_there |= if self.is_fine {
+                    read::<1>(wave, begin, &WHOLE, share, heard)
+                } else {
+                    read::<STEP>(wave, begin, &HALVED, share, heard)
+                };
             };
-            if is_there {
-                for (frame, x) in block.iter_mut().zip(heard) {
-                    frame[ear] += crossover.weigh(&mut self.bands[ear], *x, gains);
-                }
+            if moves {
+                read(was, [1.0, 0.0]);
+                read(pace, [0.0, 1.0]);
+            } else {
+                read(was, [1.0; 2]);
             }
+        }
+        if is_there {
+            // Kept out of memory, or each frame waits for the last one's.
+            let ([mut of_left, mut of_right], crossover) = (self.bands, *crossover);
+            let [left, right] = &heard;
+            let [(_, to_left), (_, to_right)] = self.ears;
+            for ((frame, left), right) in block.iter_mut().zip(left).zip(right) {
+                frame[0] += crossover.weigh(&mut of_left, *left, to_left);
+                frame[1] += crossover.weigh(&mut of_right, *right, to_right);
+            }
+            self.bands = [of_left, of_right];
         }
         self.pace = Some(if moves { pace } else { was });
     }
@@ -808,34 +810,65 @@ static WHOLE: LazyLock<Near> = LazyLock::new(|| Taps::new(1.0));
 /// Reads it [`PER_FRAME`] samples a frame, without what would fold back.
 static HALVED: LazyLock<Near> = LazyLock::new(|| Taps::new(0.55));
 
-/// Hands `count` values of `wave` from the sample `begin` on to `each`, every
-/// `step` samples one, unless all of them are off the wave.
-fn read(
+/// Adds to `out` the values of `wave` from the sample `begin` on, `STEP` samples
+/// apart, unless all of them are off the wave. How much of each goes from the
+/// first to the second of `share` on the way.
+fn read<const STEP: usize>(
     wave: &[f32],
     begin: f32,
-    step: usize,
-    count: usize,
     taps: &Near,
-    mut each: impl FnMut(usize, f32),
+    share: [f32; 2],
+    out: &mut [f32],
 ) -> bool {
+    const { assert!(STEP <= PER_FRAME as usize) }
+    /// Frames done in one go, their sums all in registers.
+    const ABREAST: usize = 8;
+    const LONG: usize = FINER * BLOCK + NEAR;
     let whole = begin.floor();
     let first = whole as i64 - Near::BEFORE as i64;
-    if first + ((step * count + NEAR) as i64) < 0 || first > wave.len() as i64 {
+    let long = STEP * out.len() + NEAR;
+    if first + (long as i64) < 0 || first > wave.len() as i64 {
         return false;
     }
+    // Every `STEP`th sample in a row.
+    let mut rows = [[0.0f32; LONG]; STEP];
+    if let Ok(first) = usize::try_from(first) {
+        let there = &wave[first.min(wave.len())..wave.len().min(first + long)];
+        let (steps, rest) = there.as_chunks::<STEP>();
+        for (i, step) in steps.iter().enumerate() {
+            for (row, x) in rows.iter_mut().zip(step) {
+                row[i] = *x;
+            }
+        }
+        for (row, x) in rows.iter_mut().zip(rest) {
+            row[steps.len()] = *x;
+        }
+    } else {
+        let before = first.unsigned_abs() as usize;
+        for (i, x) in (before..long).zip(wave) {
+            rows[i % STEP][i / STEP] = *x;
+        }
+    }
     let taps = taps.at(begin - whole);
-    let at = |k: i64| {
-        let k = usize::try_from(k).ok();
-        k.and_then(|k| wave.get(k)).copied().unwrap_or(0.0)
-    };
-    for i in 0..count {
-        let k = first + (step * i) as i64;
-        let near = usize::try_from(k).ok().and_then(|k| wave.get(k..k + NEAR));
-        let value = match near {
-            Some(near) => near.iter().zip(&taps).map(|(x, tap)| x * tap).sum(),
-            None => (k..).zip(&taps).map(|(k, tap)| at(k) * tap).sum(),
-        };
-        each(i, value);
+    let mut sums = [0.0f32; FINER * BLOCK];
+    let (parts, _) = sums.as_chunks_mut::<ABREAST>();
+    for (i, sums) in parts
+        .iter_mut()
+        .take(out.len().div_ceil(ABREAST))
+        .enumerate()
+    {
+        let mut sum = [0.0f32; ABREAST];
+        for (n, tap) in taps.iter().enumerate() {
+            let near = &rows[n % STEP][ABREAST * i + n / STEP..][..ABREAST];
+            for (sum, x) in sum.iter_mut().zip(near) {
+                *sum += tap * x;
+            }
+        }
+        *sums = sum;
+    }
+    let grows = (share[1] - share[0]) / out.len() as f32;
+    for (i, (out, sum)) in out.iter_mut().zip(sums).enumerate() {
+        *out += (share[0] + grows * i as f32) * sum;
     }
     true
 }
