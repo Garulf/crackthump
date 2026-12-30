@@ -602,9 +602,10 @@ mod tests {
     use super::*;
     use crate::acoustics::level;
 
-    /// Walls as high as the world, seen from above.
+    /// Walls, all as `high`, seen from above.
     struct Plan {
         walls: Vec<[f32; 4]>,
+        high: f32,
         rays: usize,
     }
 
@@ -623,8 +624,12 @@ mod tests {
                     let (dx, dy) = (ax - from[0], ay - from[1]);
                     let on = (dx * wy - dy * wx) / turn;
                     let part = (dx * way[1] - dy * way[0]) / turn;
-                    (turn != 0.0 && (1e-5..1.0).contains(&on) && (0.0..=1.0).contains(&part))
-                        .then_some((on, [-wy, wx, 0.0]))
+                    let under = from[2] + on * way[2] < self.high;
+                    (turn != 0.0
+                        && under
+                        && (1e-5..1.0).contains(&on)
+                        && (0.0..=1.0).contains(&part))
+                    .then_some((on, [-wy, wx, 0.0]))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             Ok(nearest.map(|(on, normal)| Hit {
@@ -652,7 +657,11 @@ mod tests {
             }
             walls.push([-door, 4.8, -door, 5.0]);
             walls.push([door, 4.8, door, 5.0]);
-            Self { walls, rays: 0 }
+            Self {
+                walls,
+                high: f32::INFINITY,
+                rays: 0,
+            }
         }
 
         fn view(&mut self, from: Vec3) -> Outlook<LEVEL> {
@@ -707,12 +716,14 @@ mod tests {
         assert!(matches!(same, Between::Nothing), "{same:?}");
         let mut field = Plan {
             walls: vec![],
+            high: f32::INFINITY,
             rays: 0,
         };
         let same = field.between([0.0, 150.0, 0.0], [0.0; 3]);
         assert!(matches!(same, Between::Nothing), "{same:?}");
         let mut street = Plan {
             walls: vec![[-9.0, -200.0, -9.0, 200.0], [9.0, -200.0, 9.0, 200.0]],
+            high: f32::INFINITY,
             rays: 0,
         };
         let same = street.between([3.0, 80.0, 0.0], [-3.0, 0.0, 0.0]);
@@ -784,7 +795,10 @@ mod tests {
         let before = plan.rays;
         search.step(&mut plan, &view).unwrap();
         assert!(plan.rays - before <= 2);
-        assert!(matches!(search.found(), Some(Between::Wall { .. })));
+        let Some(Between::Wall { thickness, .. }) = search.found() else {
+            panic!()
+        };
+        assert!((thickness - 0.2).abs() < 1e-3, "{thickness}");
     }
 
     /// While it looks again the last answer holds, unless the wall has gone.
@@ -815,6 +829,56 @@ mod tests {
         search.step(&mut plan, &view).unwrap();
         assert!(!search.done(), "the wall has gone: all is new");
         assert!(matches!(search.found(), Some(Between::Nothing)));
+    }
+
+    #[test]
+    fn a_fence_is_heard_over() {
+        let mut plan = Plan {
+            walls: vec![[-50.0, 5.0, 50.0, 5.0]],
+            high: 0.8,
+            rays: 0,
+        };
+        let between = plan.between([0.0, 9.0, 0.0], [0.0; 3]);
+        let Between::Wall { around, .. } = between else {
+            panic!("{between:?}")
+        };
+        let bend = around.unwrap();
+        assert!((0.8..2.0).contains(&bend[2]), "{bend:?}");
+    }
+
+    #[test]
+    fn a_way_round_goes_close_by_the_corner() {
+        let (gun, listener) = ([0.0, 8.0, 0.0], [0.0; 3]);
+        let mut plan = Plan {
+            walls: vec![[-3.0, 4.0, 1.0, 4.0]],
+            high: f32::INFINITY,
+            rays: 0,
+        };
+        let between = plan.between(gun, listener);
+        let Between::Wall { around, .. } = between else {
+            panic!("{between:?}")
+        };
+        let bend = around.unwrap();
+        assert!((1.0..1.3).contains(&bend[0]), "{bend:?}");
+    }
+
+    /// Neither sees anything the other does.
+    #[test]
+    fn some_of_a_shot_gets_out_of_a_room_by_a_door_round_the_corner() {
+        let (gun, listener) = ([5.0, 5.6, 0.0], [5.0, 4.0, 0.0]);
+        let mut plan = Plan::room(6.0, 14.0, 1.4);
+        let mut search = Search::new(gun, listener);
+        let between = plan.search(&mut search);
+        assert!(!search.reached.iter().any(|r| *r));
+        let Between::Wall { shared, .. } = between else {
+            panic!("{between:?}")
+        };
+        assert!((0.0005..0.05).contains(&shared), "{shared}");
+
+        let view = plan.view(listener);
+        let looked = plan.rays;
+        search.step(&mut plan, &view).unwrap();
+        assert!(search.done() && plan.rays == looked);
     }
 
     #[test]

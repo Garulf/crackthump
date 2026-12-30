@@ -301,6 +301,18 @@ mod tests {
         assert!(start < 1.2 * later, "{start} against {later}");
     }
 
+    /// What a muzzle sends one way it does not send another.
+    #[test]
+    fn a_muzzle_sends_out_as_much_as_an_even_one() {
+        for muzzle in [Muzzle::Bare, Muzzle::Brake, Muzzle::Suppressor] {
+            let beam = Directivity::new(muzzle);
+            let energy: f32 = (0..1000)
+                .map(|i| beam.towards((i as f32 + 0.5) / 500.0 - 1.0).powi(2))
+                .sum();
+            assert!((energy / 1000.0 - 1.0).abs() < 0.01, "{muzzle:?}: {energy}");
+        }
+    }
+
     /// 5.56 rifles measure 15 to 22 dB louder ahead than behind at the peak.
     #[test]
     fn a_bare_muzzle_is_loudest_ahead_and_a_brake_behind() {

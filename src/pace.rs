@@ -238,6 +238,22 @@ mod tests {
     }
 
     #[test]
+    fn the_pace_glides_to_the_one_asked_for() {
+        let mut pace = Pace::new(128);
+        pace.set(0.25);
+        let mut last = pace.now();
+        let mut steps = 0;
+        while pace.now() > 0.25 {
+            pace.plan(48);
+            assert!(last - pace.now() < 0.2, "{last} to {}", pace.now());
+            last = pace.now();
+            steps += 1;
+            assert!(steps < 1000);
+        }
+        assert!(steps > 5, "{steps} ms");
+    }
+
+    #[test]
     fn at_the_full_pace_the_world_comes_out_as_it_is() {
         let rate = OUTPUT_RATE as f32;
         let (wave, made) = tone(440.0, 0.5, |t| if t < 0.1 { 0.3 } else { 1.0 });

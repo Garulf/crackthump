@@ -1529,6 +1529,66 @@ mod tests {
         }
     }
 
+    /// Neither the hall the gun is deep in nor the one the listener is in rings
+    /// before the shot has come all the way, whichever part of it is the longer.
+    #[test]
+    fn a_shot_from_another_place_rings_nowhere_before_it_is_heard() {
+        let round = round(Muzzle::FlashHider);
+        let hall = hall();
+        for (gun, door) in [(100.0, 7.0), (100.0, 93.0)] {
+            let shot = Shot {
+                around: Some(Beyond {
+                    site: &hall,
+                    number: 7,
+                }),
+                ..shot(&round, [0.0, gun, 0.0], [0.0, 1.0, 0.0], false)
+            };
+            let at = [0.0, door, 0.0];
+            let shared = 0.1;
+            for between in [
+                Between::Opening {
+                    at,
+                    wide: 2.0,
+                    shared,
+                },
+                Between::Wall {
+                    around: Some(at),
+                    shared,
+                    thickness: 0.2,
+                    material: Material::Concrete,
+                },
+            ] {
+                let mouth = let_out(shot.muzzle, [0.0; 3], &between, &hall).unwrap();
+                assert_eq!((mouth.inside, mouth.outside), (gun - door, door));
+                let [shortest, _] = hall.delays;
+                let mut rings = 0;
+                for voice in voices(&shot, &hall, &between) {
+                    let first = match voice.into {
+                        Destination::Ears(_) => voice.at,
+                        _ => {
+                            rings += 1;
+                            voice.at + f64::from(shortest * OUTPUT_RATE as f32)
+                        }
+                    };
+                    assert!(first > frames(gun) - 2.0, "{first} {between:?}");
+                }
+                assert_eq!(rings, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blast_is_kept_for_about_every_distance() {
+        for i in 0..90 {
+            let distance = 1.07f64.powi(i);
+            let (kept, _) = aged_for(distance);
+            assert!(
+                (0.9..1.12).contains(&(kept / distance)),
+                "{kept} {distance}"
+            );
+        }
+    }
+
     /// Sound takes 70 ms from deep inside to the door, and by then most of what
     /// a yard sends back is over.
     #[test]
