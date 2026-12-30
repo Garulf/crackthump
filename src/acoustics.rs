@@ -3,7 +3,7 @@
 //! wall in the way leaves of the sound.
 
 use crate::air;
-use crate::fresnel::{Edge, through as through_a_frame};
+use crate::fresnel::{Edge, in_common, through as through_a_frame};
 
 pub type Vec3 = [f32; 3];
 
@@ -180,6 +180,10 @@ impl Surroundings {
 
 /// What lies on the straight line from the gun to the listener.
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a few a shot, copied where nothing may be allocated"
+)]
 pub enum Between {
     Nothing,
     /// Nothing, but something stands close beside: the edges next to the line of
@@ -220,6 +224,9 @@ pub struct Gap {
     /// The far edge, if that is near, and the lintel.
     pub beyond: Option<Vec3>,
     pub above: Option<Vec3>,
+    /// Which way from the first bend and this one it is free: away from what the
+    /// edge is of.
+    pub opens: [Vec3; 2],
 }
 
 /// A way round what is between.
@@ -414,29 +421,51 @@ pub fn diffraction(gun: Vec3, edge: Vec3, listener: Vec3) -> [f32; 3] {
 /// The same by a way that other edges may be near: the listener is on the free
 /// side of those.
 pub(crate) fn round(gun: Vec3, way: &Way, listener: Vec3) -> [f32; 3] {
+    let Some(gap) = way.second else {
+        return round_one(gun, way, true, listener);
+    };
     let straight = length(sub(listener, gun));
-    if let Some(gap) = way.second {
-        let (first, last) = (way.bend, gap.bend);
-        let second = Way {
-            beyond: gap.beyond,
-            frame: [None, gap.above],
-            ..Way::by(last)
-        };
-        let alone = Way {
-            second: None,
-            ..*way
-        };
-        let (a, b) = (round(gun, &alone, last), round(first, &second, listener));
-        let both = one_after_the_other(gun, first, last, listener);
-        // Each has got weaker with its own distance: together they do so once.
-        let once = length(sub(last, gun)) * length(sub(listener, first)) / straight.max(1e-3);
-        return std::array::from_fn(|i| a[i] * b[i] * both[i] * once);
-    }
+    let (first, last) = (way.bend, gap.bend);
+    let second = Way {
+        beyond: gap.beyond,
+        frame: [None, gap.above],
+        ..Way::by(last)
+    };
+    let alone = Way {
+        second: None,
+        ..*way
+    };
+    // As people walk on one of the two may come to be out of the way.
+    let hides = |from: Vec3, bend: Vec3, to: Vec3, opens: Vec3| {
+        let [before, after] = [unit(sub(bend, from)), unit(sub(to, bend))];
+        // Not counting how far that lies ahead.
+        let ahead = unit(along(before, after, 1.0));
+        let turn = sub(after, before);
+        dot(turn, along(opens, ahead, -dot(opens, ahead))) <= 0.0
+    };
+    let [is_first_shut, is_last_shut] = [
+        hides(gun, first, last, gap.opens[0]),
+        hides(first, last, listener, gap.opens[1]),
+    ];
+    let a = round_one(gun, &alone, is_first_shut, last);
+    let b = round_one(first, &second, is_last_shut, listener);
+    let hides = [is_first_shut, is_last_shut];
+    let both = one_after_the_other(gun, [first, last], gap.opens, hides, listener);
+    let far = [length(sub(last, gun)), length(sub(listener, first))];
+    // Each has got weaker with its own distance: together they do so once.
+    let once = far[0] * far[1] / straight.max(1e-3);
+    std::array::from_fn(|i| a[i] * b[i] * both[i] * once)
+}
+
+/// By a way with a single bend, which `hides` the two from each other or is only
+/// beside the way.
+fn round_one(gun: Vec3, way: &Way, hides: bool, listener: Vec3) -> [f32; 3] {
+    let straight = length(sub(listener, gun));
     let long = way.long(gun, listener);
     let beside = |edge, long| Edge::new(gun, edge, listener, long, false);
     let [below, above] = way.frame.map(|edge| Some(beside(edge?, long)));
     through_a_frame([
-        Some(Edge::new(gun, way.bend, listener, straight, true)),
+        Some(Edge::new(gun, way.bend, listener, straight, hides)),
         way.beyond.map(|edge| beside(edge, straight)),
         below,
         above,
@@ -446,29 +475,24 @@ pub(crate) fn round(gun: Vec3, way: &Way, listener: Vec3) -> [f32; 3] {
 
 /// What two edges near each other leave against what each would alone, the first
 /// for a listener at the second and the second for a gun at the first.
-///
-/// The Fresnel integral over both openings at once has two ends: right behind
-/// the edges it is the share of a quadrant in two waves that go together by the
-/// part `alike`, more when the way bends the same way twice and less when it
-/// bends back; deep in the shadow only what the wave spreads between them is left.
-/// In between, within 1 dB on the mean of the integral itself.
-fn one_after_the_other(gun: Vec3, first: Vec3, last: Vec3, listener: Vec3) -> [f32; 3] {
-    const DEEP: f32 = 1.7;
-    const MIDDLES_HZ: [f32; 3] = [245.0, 1449.0, 7937.0];
+fn one_after_the_other(
+    gun: Vec3,
+    [first, last]: [Vec3; 2],
+    opens: [Vec3; 2],
+    hides: [bool; 2],
+    listener: Vec3,
+) -> [f32; 3] {
     let [before, between, after] = [sub(first, gun), sub(last, first), sub(listener, last)];
     let [a, b, c] = [before, between, after].map(|way| length(way).max(1e-3));
     let alike = (a * c / ((a + b) * (b + c))).sqrt();
-    let spread = (1.0 - alike * alike).max(1e-6).sqrt();
-    let turn = |from: Vec3, to: Vec3| unit(sub(unit(to), unit(from)));
-    let same_way = dot(turn(before, between), turn(between, after));
-    let touching = 1.0 + same_way * alike.asin() * std::f32::consts::FRAC_2_PI;
-    let longer = |over: f32, straight: Vec3| (over - length(straight)).max(0.0).sqrt();
-    let off = longer(a + b, sub(last, gun)) + longer(b + c, sub(listener, first));
-    MIDDLES_HZ.map(|hz| {
-        let wave = air::SOUND_SPEED as f32 / hz;
-        let near = 1.0 / (1.0 + DEEP * 2.0 * off / (wave.sqrt() * spread));
-        near * touching + (1.0 - near) * spread
-    })
+    let along_it = unit(between);
+    let [ours, theirs] = opens.map(|way| along(way, along_it, -dot(way, along_it)));
+    let same_way = dot(ours, theirs) / (length(ours) * length(theirs)).max(1e-3);
+    let longer = [
+        a + b - length(sub(last, gun)),
+        b + c - length(sub(listener, first)),
+    ];
+    in_common(longer, hides, same_way * alike)
 }
 
 /// The part of the pressure that an edge beside the straight way from the gun to
@@ -584,14 +608,54 @@ mod tests {
         ] {
             let (gun, listener) = ([-a, 0.0, 0.0], [b + c, 0.0, 0.0]);
             let bends = [[0.0, first, 0.0], [b, last, 0.0]];
-            let there = one_after_the_other(gun, bends[0], bends[1], listener);
-            let back = one_after_the_other(listener, bends[1], bends[0], gun);
+            // By the edge at 0 the way bends down.
+            let opens = [
+                [0.0, 1.0f32.copysign(first), 0.0],
+                [0.0, last.signum(), 0.0],
+            ];
+            let there = one_after_the_other(gun, bends, opens, [true; 2], listener);
+            let back = one_after_the_other(
+                listener,
+                [bends[1], bends[0]],
+                [opens[1], opens[0]],
+                [true; 2],
+                gun,
+            );
             for ((there, back), reference) in there.into_iter().zip(back).zip(reference) {
                 assert!((there - back).abs() < 1e-3 * there, "{there} {back}");
                 let db = 20.0 * there.log10();
                 assert!((db - reference).abs() < 2.0, "{db} against {reference}");
             }
         }
+    }
+
+    /// The edge of a screen goes past the sight from the gun to the edge of the
+    /// next one. Fresnel's integral over both openings, which lie the same way,
+    /// stays at -7.8 dB meanwhile; the walls' mirror images add to that.
+    #[test]
+    fn a_bend_that_is_no_longer_needed_goes_without_a_jump() {
+        let up = [0.0, 1.0, 0.0];
+        let heard = |y: f32| {
+            let way = Way {
+                second: Some(Gap {
+                    bend: [0.2, y, 0.0],
+                    beyond: None,
+                    above: None,
+                    opens: [up; 2],
+                }),
+                ..Way::by([0.0, 0.1, 0.0])
+            };
+            let left = round([-10.0, 0.0, 0.0], &way, [10.2, 0.0, 0.0]);
+            20.0 * (left[1] * 20.2).log10()
+        };
+        let steps: Vec<f32> = (0..20).map(|i| heard(0.09 + 0.001 * i as f32)).collect();
+        for pair in steps.windows(2) {
+            assert!((pair[1] - pair[0]).abs() < 0.5, "{steps:.1?}");
+        }
+        assert!(
+            steps.iter().all(|db| (-8.0..-5.0).contains(db)),
+            "{steps:.1?}"
+        );
     }
 
     /// The exact field behind a rigid half plane (Svensson and others 1999)

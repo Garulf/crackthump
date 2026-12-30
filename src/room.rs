@@ -694,7 +694,7 @@ mod tests {
         let room = hall(walls, Material::Concrete);
         for after in [0.02, 0.065, 1.0] {
             let goes = |turn: f32| room.goes([turn.cos(), turn.sin(), 0.0], after);
-            let ways = [0.0, 0.8, 1.57, 2.4, 3.14, 4.7].map(goes);
+            let ways = [0.0, 0.8, 1.6, 2.4, 3.2, 4.7].map(goes);
             let most = ways.iter().copied().fold(0.0, f32::max);
             let least = ways.iter().copied().fold(f32::MAX, f32::min);
             assert!(least > 0.7 && most < 1.6 * least, "{after} {ways:?}");

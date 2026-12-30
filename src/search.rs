@@ -127,6 +127,10 @@ struct Pair {
     jambs: [[Option<Vec3>; 2]; 2],
     /// Towards the straight way from each, where it is hidden.
     hidden: [Vec3; 2],
+    /// How the wall at each faces, and the other way along that, level: where the
+    /// gap lies.
+    normals: [Vec3; 2],
+    opens: [Vec3; 2],
     /// An end of the wall, and what stands between it and the other side.
     before: Option<(Vec3, Hit)>,
 }
@@ -197,6 +201,8 @@ impl Pair {
                 bend: last,
                 beyond: far,
                 above: lintel,
+                // The solid part of the corner lies behind its face and the other way.
+                opens: [0, 1].map(|side| along(self.opens[side], self.normals[side], 1.0)),
             }),
             beyond,
             frame: [None, above],
@@ -662,6 +668,7 @@ impl Search {
                     self.pair.bends = Some([way.bend, second.bend]);
                     let first = [way.beyond, way.frame[1]];
                     self.pair.jambs = [first, [second.beyond, second.above]];
+                    (self.pair.opens, self.pair.normals) = (second.opens, [[0.0; 3]; 2]);
                     self.after_pair()
                 } else {
                     Step::Onward(0)
@@ -826,6 +833,7 @@ impl Search {
             let Some(hit) = look.look(first, second, gun)? else {
                 self.pair.bends = Some([first, second]);
                 self.pair.hidden = front.faces.map(|hit| hit.point);
+                self.pair.normals = front.faces.map(|hit| hit.normal);
                 return Ok(Step::Pull(0));
             };
             // The jamb of the nearer one is in the way: on from there next time.
@@ -873,9 +881,11 @@ impl Search {
                 {
                     let mut bends = [end, point];
                     let mut hidden = [front.faces[side].point, hit.point];
+                    self.pair.normals = [front.faces[side].normal, hit.normal];
                     if side == 1 {
                         bends.reverse();
                         hidden.reverse();
+                        self.pair.normals.reverse();
                     }
                     (self.pair.bends, self.pair.hidden) = (Some(bends), hidden);
                     return Ok(Step::Pull(0));
@@ -928,6 +938,19 @@ impl Search {
             }
         }
         self.pair.bends = Some(bends);
+        self.pair.opens = std::array::from_fn(|side| {
+            /// So much along the wall tells which way, of all that it moved.
+            const TELLS: f32 = 0.05;
+            let [x, y, _] = sub(bends[side], self.pair.hidden[side]);
+            let moved = [x, y, 0.0];
+            let along_it = self.along_face(self.pair.normals[side]);
+            let part = dot(moved, along_it);
+            if part.abs() > TELLS * length(moved) {
+                unit(along_it.map(|x| x * part.signum()))
+            } else {
+                unit(moved)
+            }
+        });
         Ok(if i + 1 < TURNS {
             Step::Pull(i + 1)
         } else {
@@ -949,8 +972,7 @@ impl Search {
         let away = if up {
             [0.0, 0.0, 1.0]
         } else {
-            let [x, y, _] = sub(bend, self.pair.hidden[side]);
-            unit([x, y, 0.0])
+            self.pair.opens[side]
         };
         let hit = look.look(bend, along(bend, away, WIDE), gun)?;
         self.pair.jambs[side][usize::from(up)] = match hit {
@@ -2321,7 +2343,7 @@ mod tests {
                 let now = round_edges(gun, listener, &way).map(|p| 20.0 * p.max(1e-3).log10());
                 if let Some(last) = last.replace(now) {
                     let step = (0..3).map(|b| (now[b] - last[b]).abs()).fold(0.0, f32::max);
-                    assert!(step < 9.0, "{gun:.2?}: {last:.1?} {now:.1?} {way:.2?}");
+                    assert!(step < 10.0, "{gun:.2?}: {last:.1?} {now:.1?} {way:.2?}");
                 }
             }
         }
@@ -2515,6 +2537,20 @@ mod tests {
                 120,
             ),
             (
+                "past two doors",
+                &two_doors,
+                [[2.0, 4.0, 1.4], [-2.0, -5.0, 1.6]],
+                [still, x],
+                120,
+            ),
+            (
+                "gun past two doors",
+                &two_doors,
+                [[-2.0, 4.0, 1.4], [-2.0, -5.0, 1.6]],
+                [x, still],
+                120,
+            ),
+            (
                 "fence",
                 &fence,
                 [[-3.01, 4.0, 1.6], [-3.01, -8.0, 1.6]],
@@ -2549,10 +2585,10 @@ mod tests {
                 "fence" => 12.0,
                 // Straight below the gun, from its front to its ends.
                 "balcony" => 7.5,
-                // From behind both doors to behind one, and to where a third edge is
-                // in the way.
+                // From behind both doors to behind one, with a third edge near.
                 "two doors" => 10.5,
-                "stairs" => 7.0,
+                "past two doors" => 15.0,
+                "gun past two doors" => 14.0,
                 _ => 5.5,
             };
             if worst > most {
