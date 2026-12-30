@@ -217,6 +217,8 @@ pub enum Between {
 pub struct Way {
     /// Where it bends, right by an edge.
     pub bend: Vec3,
+    /// Where it bends again, for a gun behind one door after the other.
+    pub second: Option<Vec3>,
     /// The far edge of the gap that it goes through, if that is narrow.
     pub beyond: Option<Vec3>,
     /// What the gap ends at across that: a window's sill and lintel.
@@ -228,9 +230,21 @@ impl Way {
     pub fn by(bend: Vec3) -> Self {
         Self {
             bend,
+            second: None,
             beyond: None,
             frame: [None; 2],
         }
+    }
+
+    /// The last bend before the listener.
+    pub fn last(&self) -> Vec3 {
+        self.second.unwrap_or(self.bend)
+    }
+
+    /// How long it is, m.
+    pub fn long(&self, gun: Vec3, listener: Vec3) -> f32 {
+        let between = length(sub(self.last(), self.bend));
+        length(sub(self.bend, gun)) + between + length(sub(listener, self.last()))
     }
 }
 
@@ -391,7 +405,17 @@ pub fn diffraction(gun: Vec3, edge: Vec3, listener: Vec3) -> [f32; 3] {
 /// side of those.
 pub(crate) fn round(gun: Vec3, way: &Way, listener: Vec3) -> [f32; 3] {
     let straight = length(sub(listener, gun));
-    let long = length(sub(way.bend, gun)) + length(sub(listener, way.bend));
+    if let Some(last) = way.second {
+        let first = way.bend;
+        let (a, b) = (
+            diffraction(gun, first, last),
+            diffraction(first, last, listener),
+        );
+        // Each has got weaker with its own distance: together they do so once.
+        let once = length(sub(last, gun)) * length(sub(listener, first)) / straight.max(1e-3);
+        return std::array::from_fn(|i| a[i] * b[i] * once);
+    }
+    let long = way.long(gun, listener);
     let beside = |edge, long| Edge::new(gun, edge, listener, long, false);
     let [below, above] = way.frame.map(|edge| Some(beside(edge?, long)));
     through_a_frame([
@@ -500,6 +524,29 @@ pub fn boxed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_edges_spread_once_and_sound_the_same_in_reverse() {
+        let gun = [-10.0, 0.0, 0.0];
+        let listener = [20.0, 0.0, 0.0];
+        let pair = |a, b| Way {
+            second: Some([b, 1.0, 0.0]),
+            ..Way::by([a, 1.0, 0.0])
+        };
+        let forward = round(gun, &pair(0.0, 10.0), listener);
+        let reverse = round(listener, &pair(10.0, 0.0), gun);
+        // Double Fresnel integral over two half planes 1 m above the
+        // direct line at 10 and 20 m, without rigid-screen images, dB.
+        for ((a, b), reference) in forward
+            .into_iter()
+            .zip(reverse)
+            .zip([-15.34, -22.18, -33.34])
+        {
+            assert!((a - b).abs() < 1e-6);
+            let db = 20.0 * (30.0 * a).log10();
+            assert!((db - reference).abs() < 2.0, "{db}");
+        }
+    }
 
     /// The exact field behind a rigid half plane (Svensson and others 1999)
     /// against the free one, dB at 250 and 8000 Hz: on the edge of the

@@ -752,14 +752,13 @@ fn ways(shot: &Shot, listener: &Listener, between: &Between) -> Vec<Path> {
         ))];
     };
     let round = |way: &Way| {
-        let long = length(sub(way.bend, shot.muzzle)) + length(sub(listener.position, way.bend));
-        let long = long.max(distance);
+        let long = way.long(shot.muzzle, listener.position).max(distance);
         let air = air::transmission(f64::from(long));
         let edge = acoustics::round(shot.muzzle, way, listener.position);
         let lean = towards(sub(way.bend, shot.muzzle));
         Path {
             distance: long,
-            from: unit(sub(way.bend, listener.position)),
+            from: unit(sub(way.last(), listener.position)),
             lean,
             gains: std::array::from_fn(|b| lean * air[b] * edge[b]),
         }
@@ -825,10 +824,15 @@ struct Door {
 
 impl Door {
     /// The opening whose near edge the sound comes round, by which the listener
-    /// sees some of what is round the gun.
+    /// sees some of what is round the gun. Past two of them they see none of it.
     fn beside(gun: Vec3, listener: Vec3, between: &Between) -> Option<Self> {
         let Between::Wall {
-            around: Some(Way { bend: edge, .. }),
+            around:
+                Some(Way {
+                    bend: edge,
+                    second: None,
+                    ..
+                }),
             shared,
             ..
         } = *between
@@ -1180,7 +1184,7 @@ fn reverberant(
             material,
         } => {
             let half_way = along(shot.muzzle, sub(listener.position, shot.muzzle), 0.5);
-            let at = around.map_or(half_way, |way| way.bend);
+            let at = around.map_or(half_way, |way| way.last());
             let wide = shared * std::f32::consts::TAU * length(sub(at, shot.muzzle));
             let area = wall_of(site.room.mean_path);
             let straight = length(sub(listener.position, shot.muzzle));
@@ -1428,11 +1432,12 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
             shared,
             thickness,
             material,
-        } => (around.map(|way| way.bend), shared, thickness, material),
+        } => (around, shared, thickness, material),
     };
     let straight = length(sub(listener, gun)).max(FEWEST_METRES);
-    let (inside, outside) = around.map_or((0.0, straight), |bend| {
-        (length(sub(bend, gun)), length(sub(listener, bend)))
+    let (inside, outside) = around.map_or((0.0, straight), |way| {
+        let outside = length(sub(listener, way.last()));
+        (way.long(gun, listener) - outside, outside)
     });
     let wide = shared * std::f32::consts::TAU * inside;
     let opening = taken_up(wide * HIGH, outside);
@@ -1442,8 +1447,8 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
     let by_the_wall = |b: usize| wall * walls[b] * walls[b];
     let seen = std::array::from_fn(|b| opening + by_the_wall(b));
     match around {
-        Some(bend) if opening > by_the_wall(1) => {
-            by(bend, inside, outside, wide, 1.0 - shared, seen)
+        Some(way) if opening > by_the_wall(1) => {
+            by(way.last(), inside, outside, wide, 1.0 - shared, seen)
         }
         _ => by(gun, 0.0, straight, whole.sqrt(), 1.0 - shared, seen),
     }
