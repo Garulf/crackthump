@@ -19,27 +19,36 @@ use crate::room::{self, Room, anywhere};
 use crate::shockwave;
 
 /// The distances a round's blast is kept for, with all that the air has done
-/// to it by then.
-const AGES: [f64; 10] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0];
+/// to it by then: from 1 to 512 m, a quarter of an octave apart, or the treble
+/// would jump between them.
+const AGES: usize = 37;
+const AGES_AN_OCTAVE: f64 = 4.0;
+
+fn age(i: usize) -> f64 {
+    (i as f64 / AGES_AN_OCTAVE).exp2()
+}
 
 fn nearest_age(distance: f64) -> usize {
-    (distance.max(1.0).log2().round() as usize).min(AGES.len() - 1)
+    ((AGES_AN_OCTAVE * distance.max(1.0).log2()).round() as usize).min(AGES - 1)
 }
 
 /// The kept distance that a blast heard at `distance` metres is played from,
 /// and what the air takes in each band on the rest of the way.
 pub fn aged_for(distance: f64) -> (f64, [f32; 3]) {
-    let kept = AGES[nearest_age(distance)];
+    let kept = age(nearest_age(distance));
     (kept, air::transmission(distance - kept))
 }
 /// How long a rough patch of wall smears an echo, s.
 const SMEARS: [f64; 3] = [2e-3, 8e-3, 28e-3];
+/// Echoes smeared alike, each with a pattern of its own: two of the same would
+/// make a comb.
+const ALIKE: usize = 4;
 
 /// One fired round, computed ahead of time and ready to be heard from
 /// anywhere.
 pub struct Round {
-    aged: [Arc<[f32]>; AGES.len()],
-    smeared: [Arc<[f32]>; SMEARS.len()],
+    aged: [Arc<[f32]>; AGES],
+    smeared: [[Arc<[f32]>; ALIKE]; SMEARS.len()],
     /// The echoes of each [`room::BIN`], no two alike: one wave played bin after
     /// bin would buzz.
     spread: [Arc<[f32]>; room::BINS],
@@ -51,9 +60,11 @@ pub struct Round {
 impl Round {
     pub fn bake(gun: &Gun, muzzle: Muzzle, tuned: Burn, fouled: bool, rng: &mut Rng) -> Self {
         let fired = blast::fire(gun, muzzle, tuned, fouled, rng);
-        let smeared = SMEARS.map(|s| smear(&fired.wave, s, rng).into());
+        let smeared = SMEARS.map(|s| std::array::from_fn(|_| smear(&fired.wave, s, rng).into()));
         Self {
-            aged: AGES.map(|to| air::absorb(&blast::travel(&fired.wave, 1.0, to), to).into()),
+            aged: std::array::from_fn(|i| {
+                air::absorb(&blast::travel(&fired.wave, 1.0, age(i)), age(i)).into()
+            }),
             smeared,
             spread: std::array::from_fn(|_| spread(&fired.wave, rng).into()),
             action: action::cycle(gun, fired.recoil, rng).map(Into::into),
@@ -67,28 +78,33 @@ impl Round {
     }
 
     fn smeared(&self, seconds: f32) -> Arc<[f32]> {
-        let nearest = SMEARS
-            .iter()
-            .position(|s| f64::from(seconds) < 2.0 * s)
-            .unwrap_or(SMEARS.len() - 1);
-        self.smeared[nearest].clone()
+        self.smeared[nearest_smear(seconds)][0].clone()
     }
 }
 
 const COPIES_PER_MS: f64 = 12.0;
 
+fn nearest_smear(seconds: f32) -> usize {
+    SMEARS
+        .iter()
+        .position(|s| f64::from(seconds) < 2.0 * s)
+        .unwrap_or(SMEARS.len() - 1)
+}
+
 /// The echo of `wave` off something rough: many small copies over `seconds`,
 /// with the energy of one.
 fn smear(wave: &[f32], seconds: f64, rng: &mut Rng) -> Vec<f32> {
     let count = (seconds * 1e3 * COPIES_PER_MS).max(8.0) as usize;
+    /// What comes later than this many times `seconds` is lost in the rest.
+    const LATEST: f64 = 2.5;
     let span = seconds * RATE;
     let copies: Vec<(usize, f32)> = (0..count)
         .map(|_| {
             let late = -f64::from(1.0 - rng.unit()).ln() * 0.5 * span;
-            (late.min(4.0 * span) as usize, rng.signed())
+            (late.min(LATEST * span) as usize, rng.signed())
         })
         .collect();
-    scattered_copies(wave, &copies, (4.0 * span) as usize + 1)
+    scattered_copies(wave, &copies, (LATEST * span) as usize + 1)
 }
 
 /// What comes back in one [`room::BIN`] from all over a place: as much in every
@@ -290,8 +306,12 @@ pub fn compose(
             &mut play,
         );
     }
+    let mut like_it = [0; SMEARS.len()];
     for (path, smear) in echoes(shot, listener, site, hidden) {
-        hear(round.smeared(smear), path.gains, &path, rng, &mut play);
+        let smear = nearest_smear(smear);
+        let wave = round.smeared[smear][like_it[smear] % ALIKE].clone();
+        like_it[smear] += 1;
+        hear(wave, path.gains, &path, rng, &mut play);
     }
     let fed = reverberant(shot, listener, &direct, site, hidden);
     let since = shot.at + frames((direct.distance - TRACED_FROM).max(0.0));
