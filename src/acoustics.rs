@@ -162,6 +162,15 @@ impl Surroundings {
 #[derive(Clone, Copy, Debug)]
 pub enum Between {
     Nothing,
+    /// Nothing, but the gun is in another place, seen through a door or gate.
+    Opening {
+        /// Its middle, at the height of the line of sight.
+        at: Vec3,
+        /// How wide it is, m.
+        wide: f32,
+        /// As for a wall.
+        shared: f32,
+    },
     Wall {
         /// The best way around: the point it bends at.
         around: Option<Vec3>,

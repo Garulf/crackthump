@@ -57,6 +57,78 @@ pub struct Room {
     pub lateness: [f32; 3],
 }
 
+/// Where the sound of a shot beside the listener has got to by [`KNOTS`]. A
+/// shot far off in the same place gets to them by the same ways, taken the
+/// other way round: so it tells how thin its sound is by then.
+pub struct Spread([Vec<Bit>; KNOTS.len()]);
+
+/// Seconds after the shot.
+const KNOTS: [f32; 8] = [0.03, 0.06, 0.1, 0.16, 0.25, 0.4, 0.6, 0.9];
+
+/// A ray's share of the sound: where it is, level, from the listener, and which
+/// way it goes there.
+struct Bit {
+    at: [f32; 2],
+    way: Vec3,
+    energy: f32,
+}
+
+impl Spread {
+    /// How strongly the place rings for the listener `after` seconds after a
+    /// shot `there`, against one beside them that sounded alike all round:
+    /// energy. `lean` tells the pressure it sets out with each way. Within some
+    /// metres it is the same.
+    pub fn at(&self, there: Vec3, after: f32, lean: impl Fn(Vec3) -> f32) -> Option<f32> {
+        const NEAREST: f32 = 8.0;
+        let far = there[0].hypot(there[1]);
+        if far < NEAREST {
+            return None;
+        }
+        let part = |knot: usize| self.part(knot, there, 0.25 * far, &lean);
+        let next = KNOTS.partition_point(|t| *t < after);
+        if next == 0 || next == KNOTS.len() {
+            return Some(part(next.min(KNOTS.len() - 1)));
+        }
+        let between = (after - KNOTS[next - 1]) / (KNOTS[next] - KNOTS[next - 1]);
+        let (before, then) = (part(next - 1), part(next));
+        Some(before + between * (then - before))
+    }
+
+    fn part(&self, knot: usize, there: Vec3, within: f32, lean: impl Fn(Vec3) -> f32) -> f32 {
+        /// So much gets everywhere, whatever the rays did not see.
+        const LEAST: f32 = 0.02;
+        let near = |bit: &Bit, x: f32, y: f32| (bit.at[0] - x).hypot(bit.at[1] - y) < within;
+        let (mut here, mut far) = (0.0, 0.0);
+        for bit in &self.0[knot] {
+            here += if near(bit, 0.0, 0.0) { bit.energy } else { 0.0 };
+            if near(bit, there[0], there[1]) {
+                far += bit.energy * lean(bit.way.map(|x| -x)).powi(2);
+            }
+        }
+        if here > 0.0 {
+            (far / here).max(LEAST)
+        } else {
+            1.0
+        }
+    }
+
+    /// Notes where a ray is at each knot on its way from one wall to the next.
+    fn note(&mut self, ray: &Ray, distance: f32) {
+        for (bits, knot) in self.0.iter_mut().zip(KNOTS) {
+            let on = knot * air::SOUND_SPEED as f32 - ray.flown;
+            if (0.0..distance).contains(&on) {
+                let [x, y, _] = along(ray.at, ray.way, on);
+                let energy = ray.energy[1];
+                bits.push(Bit {
+                    at: [x, y],
+                    way: ray.way,
+                    energy,
+                });
+            }
+        }
+    }
+}
+
 impl Room {
     pub const OPEN: Self = Self {
         open: 1.0,
@@ -68,8 +140,15 @@ impl Room {
     };
 
     pub fn of(around: &Surroundings) -> Self {
+        Self::and_spread(around).0
+    }
+
+    pub fn and_spread(around: &Surroundings) -> (Self, Spread) {
+        /// Rays enough to tell where the sound is.
+        const FOLLOWED: usize = 2 * HANDFUL;
+        let mut spread = Spread(Default::default());
         let Some(middle) = around.middle() else {
-            return Self::OPEN;
+            return (Self::OPEN, spread);
         };
         let view = View::of(around, middle);
         let nearest = around.hits().map(|h| h.distance).fold(f32::MAX, f32::min);
@@ -79,12 +158,14 @@ impl Room {
         while bounces < ENOUGH_BOUNCES && rays < MOST_HANDFULS * HANDFUL {
             for ray in 0..HANDFUL {
                 let from = view.beside(ray);
-                bounces += follow(&view, from, evenly(ray, &mut rng), &mut heard, &mut rng);
+                let way = evenly(ray, &mut rng);
+                let noted = (rays < FOLLOWED).then_some(&mut spread);
+                bounces += follow(&view, from, way, &mut heard, noted, &mut rng);
             }
             rays += HANDFUL;
         }
         let share = |energy: f32| 4.0 * std::f32::consts::PI * energy / rays as f32;
-        Self {
+        let room = Self {
             open: 1.0 - around.even_hits().count() as f32 / DIRECTIONS as f32,
             mean_path: if heard.bounces_per_m > 0.0 {
                 rays as f32 / heard.bounces_per_m
@@ -104,7 +185,8 @@ impl Room {
                     Self::OPEN.lateness[b]
                 }
             }),
-        }
+        };
+        (room, spread)
     }
 }
 
@@ -344,7 +426,14 @@ struct Ray {
 }
 
 /// Sends a ray out and says how many surfaces it met.
-fn follow(view: &View, at: Vec3, way: Vec3, heard: &mut Heard, rng: &mut Rng) -> usize {
+fn follow(
+    view: &View,
+    at: Vec3,
+    way: Vec3,
+    heard: &mut Heard,
+    mut spread: Option<&mut Spread>,
+    rng: &mut Rng,
+) -> usize {
     const FARTHEST: f32 = 1e4;
     let mut ray = Ray {
         set_out: AXES.map(|axis| dot(axis, way).max(0.0).powi(2)),
@@ -359,6 +448,9 @@ fn follow(view: &View, at: Vec3, way: Vec3, heard: &mut Heard, rng: &mut Rng) ->
         let distance = next.map_or(FARTHEST, |(d, _)| d);
         if bounces >= 2 {
             heard.pass(&ray, distance);
+        }
+        if let Some(spread) = &mut spread {
+            spread.note(&ray, distance);
         }
         let Some((_, plane)) = next else { break };
         ray.flown += distance;

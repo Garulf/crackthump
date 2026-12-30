@@ -849,8 +849,34 @@ fn walls() -> Part {
 const GUN: Vec3 = [1.2, 2.0, 0.2];
 const AIM: Vec3 = [0.0, 1.0, 0.0];
 
-fn halls() -> [Hall; 4] {
-    [
+/// What a blast has lost 16 m out, of what it still had at `from` metres, dB per
+/// band: the rays know nothing of its losing strength by being loud.
+fn worn(gun: &Gun, muzzle: Muzzle, from: f64) -> [f64; 3] {
+    const ECHOED: f64 = 16.0;
+    let fired = blast::fire(
+        gun,
+        muzzle,
+        calibrate(gun.cartridge),
+        true,
+        &mut Rng::new(9),
+    );
+    let bands = |metres: f64| -> [f64; 3] {
+        let wave = blast::travel(&fired.wave, 1.0, metres);
+        let level = |i: usize| wave.get(i).map_or(0.0, |x| *x);
+        let frames: Vec<[f32; 2]> = (0..wave.len() / 2 + 4800)
+            .map(|i| [0.5 * (level(2 * i) + level(2 * i + 1)); 2])
+            .collect();
+        in_bands(&frames)
+            .into_iter()
+            .fold([0.0; 3], |sum, e| std::array::from_fn(|b| sum[b] + e[b]))
+    };
+    let (echoed, before) = (bands(ECHOED), bands(from));
+    std::array::from_fn(|b| 10.0 * (echoed[b] / before[b]).log10())
+}
+
+/// Each with where the gun is, from the listener.
+fn halls() -> [(Hall, Vec3); 7] {
+    let near = [
         Hall {
             name: "bedroom",
             walls: [2.4, 1.6, 2.8, 1.9, 1.0, 1.6].map(Some),
@@ -875,6 +901,37 @@ fn halls() -> [Hall; 4] {
             material: Material::Brick,
             floor: Material::Asphalt,
         },
+    ];
+    let far = [
+        Hall {
+            name: "long garage, gun 40 m off",
+            walls: [15.0, 12.0, 46.0, 9.0, 2.0, 1.6].map(Some),
+            material: Material::Concrete,
+            floor: Material::Concrete,
+        },
+        Hall {
+            name: "tunnel, gun 60 m off",
+            walls: [Some(5.0), Some(4.0), None, None, Some(4.0), Some(1.6)],
+            material: Material::Concrete,
+            floor: Material::Asphalt,
+        },
+        Hall {
+            name: "street, gun 80 m off",
+            walls: [Some(9.0), Some(13.0), None, None, None, Some(1.6)],
+            material: Material::Brick,
+            floor: Material::Asphalt,
+        },
+    ];
+    let [bedroom, lobby, garage, street] = near.map(|hall| (hall, GUN));
+    let [long, tunnel, down] = far;
+    [
+        bedroom,
+        lobby,
+        garage,
+        street,
+        (long, [1.2, 40.0, 0.2]),
+        (tunnel, [1.2, 60.0, 0.2]),
+        (down, [1.2, 80.0, 0.2]),
     ]
 }
 
@@ -890,11 +947,11 @@ fn rooms() -> Part {
     let lean = Directivity::new(Muzzle::Bare);
     let mut checks = vec![];
     let heard: Vec<_> = std::thread::scope(|scope| {
-        let running = halls().map(|hall| {
+        let running = halls().map(|(hall, at)| {
             let (gun, rounds, lean) = (&gun, &rounds, &lean);
             scope.spawn(move || {
-                let traced = exact::traced(&hall, GUN, AIM, lean);
-                let shots = rounds.each_ref().map(|round| played(&hall, gun, round));
+                let traced = exact::traced(&hall, at, AIM, lean);
+                let shots = rounds.each_ref().map(|round| played(&hall, at, gun, round));
                 let bins = shots.iter().map(Vec::len).min().unwrap_or(0);
                 let mean = |i: usize, b: usize| {
                     shots.iter().map(|s| s[i][b]).sum::<f64>() / shots.len() as f64
@@ -902,7 +959,7 @@ fn rooms() -> Part {
                 let ours: Vec<[f64; 3]> = (0..bins)
                     .map(|i| std::array::from_fn(|b| mean(i, b)))
                     .collect();
-                (hall, ours, traced)
+                (hall, at, ours, traced)
             })
         });
         running
@@ -910,13 +967,14 @@ fn rooms() -> Part {
             .map(|r| r.join().expect("a hall panicked"))
             .collect()
     });
-    for (hall, ours, traced) in heard {
-        let ahead = lean.towards(-GUN[1] / exact::metres(GUN) as f32);
-        let direct = (f64::from(ahead) / exact::metres(GUN)).powi(2);
-        let start = (exact::metres(GUN) / air::SOUND_SPEED / BIN) as usize;
+    for (hall, at, ours, traced) in heard {
+        let ahead = lean.towards(-at[1] / exact::metres(at) as f32);
+        let direct = (f64::from(ahead) / exact::metres(at)).powi(2);
+        let worn = worn(&gun, Muzzle::Bare, exact::metres(at)).map(|db| 10f64.powf(db / 10.0));
+        let start = (exact::metres(at) / air::SOUND_SPEED / BIN) as usize;
         let reference: Vec<[f64; 3]> = traced[start..]
             .iter()
-            .map(|e| std::array::from_fn(|b| e[b] / direct))
+            .map(|e| std::array::from_fn(|b| e[b] * worn[b] / direct))
             .collect();
         for (b, band) in ["bass", "middle", "treble"].into_iter().enumerate() {
             for (from, to) in [(0.012, 0.05), (0.05, 0.15), (0.15, 0.4)] {
@@ -946,10 +1004,14 @@ fn rooms() -> Part {
     }
     Part {
         heading: "What a place adds to the direct sound, dB against it",
-        source: "exact: 400,000 rays traced through the same place".into(),
+        source: "exact: 400,000 rays traced through the same place\n  given: what a blast loses by its own strength, which rays do not"
+            .into(),
         checks,
     }
 }
+
+/// Where the shot itself is measured, m.
+const YARDSTICK: f32 = 5.0;
 
 /// Shots in a hall, heard from outside, off its door: what comes out of it
 /// against the sound of the shot itself a metre off.
@@ -966,6 +1028,7 @@ fn out_of_a_door() -> Part {
         )
     });
     let lean = Directivity::new(Muzzle::Bare);
+    let worn = worn(&gun, Muzzle::Bare, YARDSTICK.into());
     let cases = [
         (
             "office, 6 m from the door",
@@ -996,6 +1059,20 @@ fn out_of_a_door() -> Part {
             Material::Concrete,
         ),
         (
+            "office in sight, 6 m from the door",
+            6.0,
+            1.2,
+            [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some),
+            Material::Plaster,
+        ),
+        (
+            "concrete hall in sight, 10 m from the gate",
+            10.0,
+            3.0,
+            [9.0, 11.0, 14.0, 4.0, 4.0, 1.6].map(Some),
+            Material::Concrete,
+        ),
+        (
             "long hall, gun 24 m from the gate",
             12.0,
             3.0,
@@ -1019,6 +1096,8 @@ fn out_of_a_door() -> Part {
     ];
     let checks = std::thread::scope(|scope| {
         let running = cases.map(|(name, off, wide, walls, material)| {
+            // Aside of the door, or straight before it and in sight.
+            let aside = if name.contains("in sight") { 0.0 } else { 3.0 };
             let (gun, rounds, lean) = (&gun, &rounds, &lean);
             scope.spawn(move || {
                 let hall = Hall {
@@ -1032,13 +1111,13 @@ fn out_of_a_door() -> Part {
                     wide,
                     high: 2.2,
                 };
-                let from_the_door = [3.0, walls[3].expect("the door's wall"), 0.0];
+                let from_the_door = [aside, walls[3].expect("the door's wall"), 0.0];
                 let muzzle = [from_the_door[0], off + from_the_door[1], 0.0];
                 let traced = exact::traced_out(&hall, &door, muzzle, AIM, lean, &before(&door));
                 let ours = heard_outside(&hall, &door, gun, rounds, muzzle);
                 let start =
                     ((off + length(from_the_door)) as f64 / air::SOUND_SPEED / BIN) as usize;
-                compared_outside(&hall, &ours[start..], &traced[start..])
+                compared_outside(&hall, &ours[start..], &traced[start..], worn)
             })
         });
         (running.into_iter())
@@ -1048,7 +1127,7 @@ fn out_of_a_door() -> Part {
     Part {
         heading: "What comes out of a door after a shot inside, dB against the shot at 1 m",
         source:
-            "exact: 3,000,000 rays traced through the hall and its door, heard from seven places"
+            "exact: 3,000,000 rays traced through the hall and its door, heard from seven places\n  given: what a blast loses by its own strength, which rays do not"
                 .into(),
         checks,
     }
@@ -1064,7 +1143,12 @@ fn before(door: &Door) -> [Vec3; 7] {
     })
 }
 
-fn compared_outside(hall: &Hall, ours: &[[f64; 3]], traced: &[[f64; 3]]) -> Vec<Check> {
+fn compared_outside(
+    hall: &Hall,
+    ours: &[[f64; 3]],
+    traced: &[[f64; 3]],
+    worn: [f64; 3],
+) -> Vec<Check> {
     let mut checks = vec![];
     for (b, band) in ["bass", "middle", "treble"].into_iter().enumerate() {
         for (from, to) in [(0.05, 0.15), (0.15, 0.4)] {
@@ -1083,7 +1167,7 @@ fn compared_outside(hall: &Hall, ours: &[[f64; 3]], traced: &[[f64; 3]]) -> Vec<
                     to * 1e3
                 ),
                 ours: level(ours),
-                reference: level(traced),
+                reference: level(traced) + worn[b],
                 within: Within::By(4.0),
             });
         }
@@ -1100,18 +1184,25 @@ fn heard_outside(
     rounds: &[Round],
     muzzle: Vec3,
 ) -> Vec<[f64; 3]> {
-    const YARDSTICK: f32 = 5.0;
     let site = Site::new(boxed(muzzle, hall.walls, hall.material, hall.floor));
     let nowhere = Site::new(Surroundings::OPEN);
     let half = 0.5 * door.wide;
     let edge = |side: f32| sub(along(door.middle, [1.0, 0.0, 0.0], side * half), muzzle);
     let turn = |v: Vec3| v[0].atan2(-v[1]);
     let shared = (turn(edge(1.0)) - turn(edge(-1.0))).abs() / std::f32::consts::TAU;
-    let between = Between::Wall {
-        around: Some([half, door.middle[1], 0.0]),
-        shared,
-        thickness: 0.3,
-        material: Material::Concrete,
+    let between = if muzzle[0] == 0.0 {
+        Between::Opening {
+            at: [0.0, door.middle[1], 0.0],
+            wide: door.wide,
+            shared,
+        }
+    } else {
+        Between::Wall {
+            around: Some([half, door.middle[1], 0.0]),
+            shared,
+            thickness: 0.3,
+            material: Material::Concrete,
+        }
     };
     let mut mean = vec![[0.0f64; 3]; (1.0 / BIN) as usize];
     for (i, round) in rounds.iter().enumerate() {
@@ -1174,12 +1265,12 @@ fn listener() -> Listener {
 }
 
 /// Energy per band and bin after the direct sound, which counts 1.
-fn played(hall: &Hall, gun: &Gun, round: &Round) -> Vec<[f64; 3]> {
+fn played(hall: &Hall, at: Vec3, gun: &Gun, round: &Round) -> Vec<[f64; 3]> {
     let site = Site::new(boxed([0.0; 3], hall.walls, hall.material, hall.floor));
     let shot = Shot {
         gun,
         round,
-        muzzle: GUN,
+        muzzle: at,
         aim: AIM,
         range: 300.0,
         own: false,
@@ -1204,10 +1295,10 @@ fn played(hall: &Hall, gun: &Gun, round: &Round) -> Vec<[f64; 3]> {
         in_bands(&out)
     };
     let direct = bands(&voices[..1]);
-    let all_round = head_all_round();
+    let all_round = head_all_round(at);
     let direct: [f64; 3] =
         std::array::from_fn(|b| direct.iter().map(|e| e[b]).sum::<f64>() * all_round[b]);
-    let start = (exact::metres(GUN) / air::SOUND_SPEED / BIN) as usize;
+    let start = (exact::metres(at) / air::SOUND_SPEED / BIN) as usize;
     bands(&voices)[start..]
         .iter()
         .map(|e| std::array::from_fn(|b| e[b] / direct[b]))
@@ -1216,8 +1307,8 @@ fn played(hall: &Hall, gun: &Gun, round: &Round) -> Vec<[f64; 3]> {
 
 /// What the head does to sound from all sides against what it did to the
 /// direct sound: the rays are counted by a bare microphone.
-fn head_all_round() -> [f64; 3] {
-    let from = GUN.map(|x| x / exact::metres(GUN) as f32);
+fn head_all_round(gun: Vec3) -> [f64; 3] {
+    let from = gun.map(|x| x / exact::metres(gun) as f32);
     let head = Head::new(&listener());
     let energy = |from: Vec3| -> [f64; 3] {
         let Destination::Ears(ears) = head.ears(from, [1.0; 3]) else {
