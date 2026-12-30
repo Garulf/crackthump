@@ -549,7 +549,14 @@ impl Path {
     fn gains_when_aged(&self) -> [f32; 3] {
         let whole = air::transmission(f64::from(self.distance));
         let (_, rest) = aged_for(f64::from(self.distance));
-        std::array::from_fn(|b| self.gains[b] * rest[b] / whole[b])
+        std::array::from_fn(|b| {
+            // From many miles off the air leaves nothing of the treble.
+            if whole[b] > 0.0 {
+                self.gains[b] * rest[b] / whole[b]
+            } else {
+                0.0
+            }
+        })
     }
 
     fn loudness(&self) -> f32 {
@@ -2620,6 +2627,25 @@ mod tests {
         let [free, by_the_mouth] = [&Between::Nothing, &mouth].map(|way| rings(4.0, way) - beside);
         println!("{free} {by_the_mouth}");
         assert!(free < -4.0 && by_the_mouth < -4.0, "{free} {by_the_mouth}");
+    }
+
+    /// The air leaves nothing of the treble there, and nothing over nothing is
+    /// not a gain.
+    #[test]
+    fn a_gun_beyond_all_hearing_has_gains_all_the_same() {
+        let round = round(Muzzle::FlashHider);
+        for far in [14_000.0, 20_000.0, 1e6] {
+            let shot = shot(&round, [0.0, far, 0.0], [0.0, 1.0, 0.0], false);
+            for voice in voices(&shot, &field(), &Between::Nothing) {
+                let gains = match voice.into {
+                    Destination::Ears(ears) => ears.map(|(_, gains)| gains).concat(),
+                    Destination::Head { gains, .. }
+                    | Destination::Place(gains)
+                    | Destination::Beyond { gains, .. } => gains.to_vec(),
+                };
+                assert!(gains.iter().all(|g| g.is_finite()), "{far} m: {gains:?}");
+            }
+        }
     }
 
     /// However far off the gun is: what the lines need to get going is not taken

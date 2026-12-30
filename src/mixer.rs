@@ -505,8 +505,11 @@ impl Mixer {
     /// Takes a voice, or drops it when too many are on their way, the faint ones
     /// first.
     pub fn play(&mut self, voice: impl Into<Playing>) {
+        /// What comes later than this is from nowhere near: 20 km.
+        const LATEST: f64 = 60.0 * OUTPUT_RATE as f64;
         let coming = Coming(voice.into());
-        if !coming.0.voice.at.is_finite() {
+        let wait = coming.0.voice.at - self.now as f64;
+        if !(f64::NEG_INFINITY..LATEST).contains(&wait) {
             self.discard(Spent::Wave(coming.0.voice.wave));
             return;
         }
@@ -1359,6 +1362,20 @@ mod tests {
         assert!((peak(1) - peak(0)).abs_diff(24) <= 1);
         assert!(mixer.is_silent());
         assert_eq!(mixer.spent.len(), 1);
+    }
+
+    #[test]
+    fn a_voice_from_no_place_on_earth_is_not_waited_for() {
+        let mut mixer = Mixer::new();
+        for at in [f64::NAN, f64::INFINITY, 1e20, 1e7] {
+            mixer.play(Voice {
+                wave: click(),
+                at,
+                into: Destination::Ears([(0.0, [1.0; 3]); 2]),
+            });
+            assert!(mixer.is_silent(), "{at}");
+        }
+        assert_eq!(mixer.spent.len(), 4);
     }
 
     /// How much of a tone in the world is heard at `pace`, dB.
