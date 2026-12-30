@@ -463,6 +463,21 @@ impl Site {
 }
 
 impl Site {
+    /// How far the wall that `gate`, seen from the gun, is in lies from it, m, if
+    /// the place has no wall over against that one.
+    fn open_behind(&self, gate: Vec3) -> Option<f32> {
+        /// So near a wall the gate is in it, m.
+        const IN_IT: f32 = 1.0;
+        let upright = || self.view.planes.iter().filter(|p| p.normal[2].abs() < 0.5);
+        let off = |p: &room::Plane| (dot(p.normal, gate) - p.offset).abs();
+        let wall = upright()
+            .filter(|p| dot(p.normal, gate) < 0.0 && off(p) < IN_IT)
+            .min_by(|a, b| off(a).total_cmp(&off(b)))?;
+        let is_open = self.around.clear(wall.normal) >= crate::acoustics::REACH
+            && upright().all(|p| dot(p.normal, wall.normal) > -0.5);
+        is_open.then(|| -dot(wall.normal, gate))
+    }
+
     /// The part of the pressure of what reverberates that is left after `when`
     /// seconds.
     fn left_by(&self, when: f32) -> [f32; 3] {
@@ -1158,6 +1173,20 @@ fn set_out_towards(shares: [f32; 6], leaning: impl Fn(Vec3) -> f32) -> f32 {
         .sum()
 }
 
+/// How much of what is in a place without a back wall `after` a shot leaves by
+/// its front, `depth` metres off, which the shot sends `ahead` to, against as much
+/// going all ways alike: energy.
+///
+/// Between the side walls sound keeps its speed along the place. What leaves only
+/// now was that slow, and only what roughness turns round comes out straight.
+fn leaves_open_ends(depth: f32, after: f32, ahead: f32) -> f32 {
+    /// Of a scattered part all ways alike: the square of its share of the speed
+    /// outwards, half of it being on its way in.
+    const TURNED: f32 = 1.0 / 6.0;
+    let along = (depth / (air::SOUND_SPEED as f32 * after)).min(1.0).powi(2);
+    along * ahead + (1.0 - along) * TURNED
+}
+
 /// When the echoes of bin `i` start, s after the shot, and which part of them,
 /// where the shot itself takes `there` seconds to: nothing comes before it.
 fn still_to_come(i: usize, there: f32) -> Option<(f32, f32)> {
@@ -1212,7 +1241,18 @@ fn ringing_out(
             },
         });
     };
-    let blast = |_, set_out: Option<[f32; 6]>| set_out.map_or(1.0, |s| set_out_towards(s, leaning));
+    let gate = sub(
+        along(listener.position, mouth.from, mouth.outside),
+        shot.muzzle,
+    );
+    let open_behind = (mouth.inside > 0.0 && mouth.wide > 0.0)
+        .then(|| site.open_behind(gate))
+        .flatten();
+    let blast = |after: f32, set_out: Option<[f32; 6]>| match (open_behind, set_out) {
+        (Some(depth), _) => leaves_open_ends(depth, after, leaning(unit(gate)).powi(2)),
+        (None, Some(shares)) => set_out_towards(shares, leaning),
+        (None, None) => 1.0,
+    };
     // Others than theirs, so that the place does not echo the listener's own.
     let waves = round.thrown.other_spread();
     ring_of_blast(round, site, there, waves, blast, &mut hear);
@@ -1480,7 +1520,7 @@ impl Head {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acoustics::{Material, boxed};
+    use crate::acoustics::{Material, boxed, direction};
     use crate::arsenal::gun;
     use crate::interior::calibrate;
     use crate::mixer::Mixer;
@@ -2098,6 +2138,47 @@ mod tests {
 
     /// Sound takes 70 ms from deep inside to the door, and by then most of what
     /// a yard sends back is over.
+    #[test]
+    fn a_hangar_is_open_behind_only_without_a_back_wall() {
+        let hangar = |back| {
+            boxed(
+                [0.0; 3],
+                [
+                    Some(12.0),
+                    Some(8.0),
+                    back,
+                    Some(24.0),
+                    Some(6.0),
+                    Some(1.6),
+                ],
+                Material::Metal,
+                Material::Concrete,
+            )
+        };
+        let gate = [3.0, -24.0, 0.0];
+        let depth = Site::new(hangar(None)).open_behind(gate);
+        assert!(depth.is_some_and(|d| (d - 24.0).abs() < 0.5), "{depth:?}");
+        assert_eq!(Site::new(hangar(Some(30.0))).open_behind(gate), None);
+        assert_eq!(field().open_behind(gate), None);
+
+        // Straight behind the gun there is a window in the back wall.
+        let mut around = hangar(Some(9.0));
+        let behind = (0..crate::acoustics::RAYS)
+            .max_by(|a, b| direction(*a)[1].total_cmp(&direction(*b)[1]))
+            .unwrap();
+        around.hits[behind] = None;
+        assert_eq!(Site::new(around).open_behind(gate), None);
+    }
+
+    #[test]
+    fn what_stays_in_a_place_open_at_both_ends_leaves_it_slowly() {
+        let there = 24.0 / air::SOUND_SPEED as f32;
+        assert!((leaves_open_ends(24.0, there, 1.0) - 1.0).abs() < 1e-3);
+        let parts = [1.0, 2.0, 4.0, 8.0].map(|n| leaves_open_ends(24.0, n * there, 1.0));
+        assert!(parts.is_sorted_by(|a, b| a > b), "{parts:?}");
+        assert!((0.16..0.2).contains(&parts[3]), "{parts:?}");
+    }
+
     #[test]
     fn a_gun_deep_in_a_yard_rings_out_less_than_one_by_the_gate() {
         let round = round(Muzzle::FlashHider);
