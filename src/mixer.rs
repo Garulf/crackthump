@@ -274,19 +274,36 @@ impl Playing {
                 gains,
                 pace: thought,
             } => {
-                let side = from.for_head(right).side;
+                let came = from.for_head(right);
                 let is_alike = pace <= ALIKE * thought && thought <= ALIKE * pace;
-                let is_turned = (side - from.side).abs() > TURNED;
-                if !is_alike || is_turned || is_fine != self.is_fine {
-                    self.ears = fitted(crossover(is_fine), head::ears(side, gains, pace));
-                }
+                let is_turned = (came.side - from.side).abs() > TURNED;
+                let is_as_thought = is_alike && !is_turned && is_fine == self.is_fine;
                 self.is_fine = is_fine;
+                self.voice.into = Destination::Head {
+                    from: came,
+                    gains,
+                    pace,
+                };
+                if !is_as_thought {
+                    self.ears = self.ears_at(pace);
+                }
             }
             Destination::Ears(ears) if is_fine => {
                 self.ears = fitted(&FINE, ears);
                 self.is_fine = true;
             }
             Destination::Ears(_) | Destination::Place(_) | Destination::Beyond { .. } => {}
+        }
+    }
+
+    /// What each ear gets while the world runs at `pace`. The head it came in to
+    /// does not turn any more.
+    fn ears_at(&self, pace: f32) -> EachEar {
+        match self.voice.into {
+            Destination::Head { from, gains, .. } => {
+                fitted(crossover(self.is_fine), head::ears(from.side, gains, pace))
+            }
+            _ => self.ears,
         }
     }
 
@@ -757,7 +774,8 @@ impl Playing {
     }
 
     /// What comes to the ears, in `block` or in [`FINER`] frames for each of the
-    /// world's. The head stays as wide while the world, now at `pace`, slows down.
+    /// world's. While the world slows down, to `pace` now, the head stays as wide
+    /// and shades each pitch as it is heard.
     fn add_to_ears(&mut self, now: u64, pace: f32, block: &mut [[f32; 2]]) {
         const { assert!(FINER == STEP) }
         /// The ears move by no less, frames.
@@ -767,6 +785,7 @@ impl Playing {
         let was = self.pace.unwrap_or(pace);
         let latest = self.ears[0].0.max(self.ears[1].0);
         let moves = (pace - was).abs() * latest * OUTPUT_RATE as f32 > LEAST;
+        let then = if moves { self.ears_at(pace) } else { self.ears };
         let mut heard = [[0.0; FINER * BLOCK]; 2];
         let mut is_there = false;
         for ((late, _), heard) in self.ears.iter().zip(&mut heard) {
@@ -790,13 +809,29 @@ impl Playing {
             // Kept out of memory, or each frame waits for the last one's.
             let ([mut of_left, mut of_right], crossover) = (self.bands, *crossover);
             let [left, right] = &heard;
-            let [(_, to_left), (_, to_right)] = self.ears;
-            for ((frame, left), right) in block.iter_mut().zip(left).zip(right) {
-                frame[0] += crossover.weigh(&mut of_left, *left, to_left);
-                frame[1] += crossover.weigh(&mut of_right, *right, to_right);
+            let [mut to_left, mut to_right] = self.ears.map(|(_, gains)| gains);
+            let frames = block.iter_mut().zip(left).zip(right);
+            if moves {
+                let long = frames.len() as f32;
+                let grows = |ear: usize| -> [f32; 3] {
+                    std::array::from_fn(|b| (then[ear].1[b] - self.ears[ear].1[b]) / long)
+                };
+                let (by_left, by_right) = (grows(0), grows(1));
+                for ((frame, left), right) in frames {
+                    frame[0] += crossover.weigh(&mut of_left, *left, to_left);
+                    frame[1] += crossover.weigh(&mut of_right, *right, to_right);
+                    to_left = std::array::from_fn(|b| to_left[b] + by_left[b]);
+                    to_right = std::array::from_fn(|b| to_right[b] + by_right[b]);
+                }
+            } else {
+                for ((frame, left), right) in frames {
+                    frame[0] += crossover.weigh(&mut of_left, *left, to_left);
+                    frame[1] += crossover.weigh(&mut of_right, *right, to_right);
+                }
             }
             self.bands = [of_left, of_right];
         }
+        self.ears = then;
         self.pace = Some(if moves { pace } else { was });
     }
 }
@@ -912,6 +947,8 @@ struct Beyond {
     heard_from: Option<(Out, f32)>,
     towards: Heard,
     now: Heard,
+    /// The world's pace at the end of the last block.
+    pace: f32,
     bands: [Bands; 2],
     /// The last of what both ears hear alike, for the farther one.
     alike: [f32; BLOCK],
@@ -920,7 +957,7 @@ struct Beyond {
 /// How two ears hear a place's ringing from outside.
 #[derive(Clone, Copy, Default)]
 struct Heard {
-    /// Each ear's lateness, frames, and gains.
+    /// Each ear's lateness, frames of the listener's, and gains.
     ears: EachEar,
     /// The parts of the pressure that they hear alike and each for itself.
     parts: [f32; 2],
@@ -936,10 +973,9 @@ impl Heard {
         let turns = std::f32::consts::TAU * PITCH * pace * APART / air::SOUND_SPEED as f32;
         let x = (turns * out.wide).max(1e-3);
         let alike = (x.sin() / x).max(0.0);
-        let frames = pace * OUTPUT_RATE as f32;
         Self {
             ears: fitted(crossover, head::ears(out.from.side, [1.0; 3], pace))
-                .map(|(late, gains)| (late * frames, gains)),
+                .map(|(late, gains)| (late * OUTPUT_RATE as f32, gains)),
             parts: [0.5 * (1.0 + alike), 0.5 * (1.0 - alike)].map(f32::sqrt),
         }
     }
@@ -969,6 +1005,7 @@ impl Beyond {
             heard_from: None,
             towards: Heard::default(),
             now: Heard::default(),
+            pace: 1.0,
             bands: [Bands::default(); 2],
             alike: [0.0; BLOCK],
         }
@@ -995,8 +1032,10 @@ impl Beyond {
     fn add(&mut self, pace: f32, crossover: &Crossover, block: &mut [[f32; 2]]) {
         if self.place.asleep {
             self.now = self.towards;
+            self.pace = pace;
         }
         let was = self.now;
+        let was_pace = std::mem::replace(&mut self.pace, pace);
         (self.now).follow(&self.towards, block.len() as f32 / pace);
         let mut heard = [[0.0; 2]; BLOCK];
         let is_sent = std::mem::take(&mut self.is_sent);
@@ -1021,7 +1060,8 @@ impl Beyond {
             let part = (i + 1) as f32 / long;
             for (ear, own) in [apart, -apart].into_iter().enumerate() {
                 let (late, gains) = self.now.ears[ear];
-                let late = was.ears[ear].0 + part * (late - was.ears[ear].0);
+                let before = was.ears[ear].0 * was_pace;
+                let late = before + part * (late * pace - before);
                 let at = (BLOCK + i) as f32 - late;
                 let (whole, between) = (at as usize, at.fract());
                 let alike =
@@ -1788,6 +1828,45 @@ mod tests {
         assert!((apart - 31).abs() <= 10, "{apart} frames");
     }
 
+    #[test]
+    fn a_voice_that_sounds_on_is_shaded_as_one_that_comes_in_at_the_new_pace() {
+        let tone: Wave = (0..200_000)
+            .map(|i| (std::f32::consts::TAU * i as f32 / 12.0).sin())
+            .collect::<Vec<_>>()
+            .into();
+        let heard = |before: f32, after: f32| {
+            let mut mixer = Mixer::microphone();
+            mixer.set_pace(before);
+            let mut out = vec![[0.0f32; 2]; 24_000];
+            mixer.render(&mut out[..2_400]);
+            mixer.play(Voice {
+                wave: tone.clone(),
+                at: 0.0,
+                into: Destination::Head {
+                    from: Bearing::new(EAST, EAST),
+                    gains: [1.0; 3],
+                    pace: before,
+                },
+            });
+            mixer.render(&mut out[2_400..4_800]);
+            mixer.set_pace(after);
+            mixer.render(&mut out[4_800..]);
+            [0, 1].map(|ear| {
+                let energy: f32 = out[12_000..].iter().map(|f| f[ear] * f[ear]).sum();
+                10.0 * energy.log10()
+            })
+        };
+        for (before, after) in [(1.0, 0.7), (0.5, 0.25), (0.25, 0.5), (1.0, 0.95)] {
+            let (stayed, came) = (heard(before, after), heard(after, after));
+            for (stayed, came) in stayed.into_iter().zip(came) {
+                assert!(
+                    (stayed - came).abs() < 0.2,
+                    "{before} to {after}: {stayed} against {came} dB"
+                );
+            }
+        }
+    }
+
     /// Two clicks in one wave, the second after the world has slowed down.
     #[test]
     fn the_head_stays_as_wide_while_the_world_slows_down() {
@@ -1939,6 +2018,31 @@ mod tests {
         let (stayed, turned) = (heard(EAST, 1.0, 1.0), heard(WEST, 1.0, 1.0));
         let sum = to_the_right(&stayed) + to_the_right(&turned);
         assert!(to_the_right(&stayed) > 3.0 && sum.abs() < 1.0, "{sum}");
+    }
+
+    #[test]
+    fn a_ringing_place_stays_where_it_is_while_the_pace_changes() {
+        for (before, after) in [(1.0, 0.25), (0.25, 1.0)] {
+            let mut mixer = Mixer::microphone();
+            mixer.enter_beyond(1, hall());
+            mixer.set_pace(before);
+            let mut out = vec![[0.0f32; 2]; 24_000];
+            mixer.render(&mut out[..1]);
+            mixer.play(a_shot_next_door(1, EAST));
+            mixer.render(&mut out[..12_000]);
+            mixer.set_pace(after);
+            mixer.render(&mut out[12_000..]);
+            for from in [12_240, 12_480, 12_720] {
+                let out = &out[from..from + 960];
+                let behind = (0..120)
+                    .max_by(|a, b| alike(out, *a).total_cmp(&alike(out, *b)))
+                    .unwrap();
+                assert!(
+                    (25..=40).contains(&behind),
+                    "{before} to {after}, {from}: {behind}"
+                );
+            }
+        }
     }
 
     #[test]
