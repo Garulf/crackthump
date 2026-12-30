@@ -1323,6 +1323,20 @@ fn out_of_a_door() -> Part {
             ],
             Material::Metal,
         ),
+        (
+            "hangar 54 m deep, gun 24 m from the gate",
+            12.0,
+            6.0,
+            [12.0, 8.0, 30.0, 24.0, 6.0, 1.6].map(Some),
+            Material::Metal,
+        ),
+        (
+            "hangar 124 m deep, gun 24 m from the gate",
+            12.0,
+            6.0,
+            [12.0, 8.0, 100.0, 24.0, 6.0, 1.6].map(Some),
+            Material::Metal,
+        ),
     ];
     let checks = std::thread::scope(|scope| {
         let running = cases.map(|(name, off, wide, walls, material)| {

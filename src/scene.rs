@@ -291,21 +291,30 @@ fn ring_early<'a>(
     tail
 }
 
-/// The blast in `site`. What `hear` gets last is for the place's lines.
+/// The blast in `site`. What `hear` gets last is for the place's lines. If more
+/// is heard from some time on, `grows`, they are sent the rest then.
 fn ring_of_blast<'a>(
     round: &'a Round,
     site: &Site,
     there: f32,
     waves: impl Iterator<Item = &'a Flown> + Clone,
     strength: impl Fn(f32, Option<[f32; 6]>) -> f32,
+    grows: Option<f32>,
     hear: &mut dyn FnMut(&Flown, f32, [f32; 3], bool),
 ) {
-    let tail = ring_early(site, there, waves, &strength, hear);
+    let tail = ring_early(site, there, waves.clone(), &strength, hear);
+    let grows = grows.filter(|when| *when > tail.rings());
     let half_over = tail.rings() + std::f32::consts::LN_2 * site.room.lateness[1];
-    let lean = strength(half_over, None).sqrt();
+    let until = |when: f32| half_over.min(0.5 * (tail.rings() + when));
+    let before = strength(grows.map_or(half_over, until), None);
     // What reverberates has been scattered already.
     let late = &round.thrown.smeared[site.scattered()][0];
-    hear(late, tail.sent, tail.left.map(|left| lean * left), true);
+    let left = tail.left.map(|left| before.sqrt() * left);
+    hear(late, tail.sent, left, true);
+    if let Some((when, wave)) = grows.zip(waves.last()) {
+        let (at, left) = tail.sends_more(site, when, strength(when, None) - before);
+        hear(wave, at, left, true);
+    }
 }
 
 /// The bullet's shock in `site`. The more of its way is heard the more the
@@ -338,9 +347,8 @@ fn ring_of_bullet<'a>(
             // blast there must be nothing.
             let sets_in = flight.blast_first && since == tail.rings();
             let when = if sets_in { knot } else { 0.5 * (since + knot) };
-            let part = (by_then - before).sqrt();
-            let left = site.left_by(when).map(|left| part * left);
-            hear(wave, tail.sent + when - tail.rings(), left, true);
+            let (at, left) = tail.sends_more(site, when, by_then - before);
+            hear(wave, at, left, true);
             before = by_then;
         }
         since = since.max(knot);
@@ -466,9 +474,9 @@ impl Site {
 }
 
 impl Site {
-    /// How far the wall that `gate`, seen from the gun, is in lies from it, m, if
-    /// the place has no wall over against that one.
-    fn open_behind(&self, gate: Vec3) -> Option<f32> {
+    /// The front that `gate`, seen from the gun, is in, and until when nothing
+    /// comes back to it from the other end of the place.
+    fn front(&self, gate: Vec3) -> Option<Front> {
         /// So near a wall the gate is in it, m.
         const IN_IT: f32 = 1.0;
         let upright = || self.view.planes.iter().filter(|p| p.normal[2].abs() < 0.5);
@@ -476,9 +484,18 @@ impl Site {
         let wall = upright()
             .filter(|p| dot(p.normal, gate) < 0.0 && off(p) < IN_IT)
             .min_by(|a, b| off(a).total_cmp(&off(b)))?;
-        let is_open = self.around.clear(wall.normal) >= crate::acoustics::REACH
-            && upright().all(|p| dot(p.normal, wall.normal) > -0.5);
-        is_open.then(|| -dot(wall.normal, gate))
+        let clear = self.around.clear(wall.normal);
+        let behind = upright()
+            .filter(|p| dot(p.normal, wall.normal) < -0.5)
+            .map(|p| -p.offset)
+            .fold(clear, f32::min);
+        let depth = -dot(wall.normal, gate);
+        let returns = (behind < crate::acoustics::REACH)
+            .then(|| (2.0 * behind + depth) / air::SOUND_SPEED as f32);
+        Some(Front {
+            depth,
+            returns: returns.unwrap_or(f32::INFINITY),
+        })
     }
 
     /// The part of the pressure of what reverberates that is left after `when`
@@ -494,6 +511,14 @@ impl Site {
         let begins = room::RINGS_AFTER * air::SOUND_SPEED as f32;
         nearest_smear((6.0 * self.room.mean_path).min(begins))
     }
+}
+
+/// The wall of a place that sound leaves it by.
+struct Front {
+    /// How far from the gun it is, m.
+    depth: f32,
+    /// How long after the shot the wall over against it has sent sound here, s.
+    returns: f32,
 }
 
 /// One way from the gun to the listener.
@@ -638,6 +663,7 @@ pub fn compose(
         there,
         round.thrown.spread.iter(),
         blast,
+        None,
         &mut hear,
     );
     if let Some(trail) = round.trail.as_ref().filter(|_| is_in) {
@@ -1149,6 +1175,14 @@ impl Tail {
         self.starts + self.waits
     }
 
+    /// When the lines are sent what comes to the place by `when`, and how much of
+    /// the pressure, for that much more energy.
+    fn sends_more(&self, site: &Site, when: f32, energy: f32) -> (f32, [f32; 3]) {
+        let part = energy.max(0.0).sqrt();
+        let left = site.left_by(when).map(|left| part * left);
+        (self.sent + when - self.rings(), left)
+    }
+
     /// What comes before the lines ring, [`room::BIN`] by [`room::BIN`]: when,
     /// and its pressure.
     fn until_the_lines(&self, site: &Site) -> impl Iterator<Item = (f32, [f32; 3])> {
@@ -1176,8 +1210,8 @@ fn set_out_towards(shares: [f32; 6], leaning: impl Fn(Vec3) -> f32) -> f32 {
         .sum()
 }
 
-/// How much of what is in a place without a back wall `after` a shot leaves by
-/// its front, `depth` metres off, which the shot sends `ahead` to, against as much
+/// How much of what is in a place `after` a shot, before its back wall sends
+/// anything, leaves by its front, `depth` metres off, which the shot sends `ahead` to, against as much
 /// going all ways alike: energy.
 ///
 /// Between the side walls sound keeps its speed along the place. What leaves only
@@ -1248,17 +1282,20 @@ fn ringing_out(
         along(listener.position, mouth.from, mouth.outside),
         shot.muzzle,
     );
-    let open_behind = (mouth.inside > 0.0 && mouth.wide > 0.0)
-        .then(|| site.open_behind(gate))
+    let front = (mouth.inside > 0.0 && mouth.wide > 0.0)
+        .then(|| site.front(gate))
         .flatten();
-    let blast = |after: f32, set_out: Option<[f32; 6]>| match (open_behind, set_out) {
-        (Some(depth), _) => leaves_open_ends(depth, after, leaning(unit(gate)).powi(2)),
-        (None, Some(shares)) => set_out_towards(shares, leaning),
-        (None, None) => 1.0,
+    let blast = |after: f32, set_out: Option<[f32; 6]>| match (&front, set_out) {
+        (Some(front), _) if after < front.returns => {
+            leaves_open_ends(front.depth, after, leaning(unit(gate)).powi(2))
+        }
+        (_, Some(shares)) => set_out_towards(shares, leaning),
+        (_, None) => 1.0,
     };
     // Others than theirs, so that the place does not echo the listener's own.
     let waves = round.thrown.other_spread();
-    ring_of_blast(round, site, there, waves, blast, &mut hear);
+    let returns = front.as_ref().map(|front| front.returns);
+    ring_of_blast(round, site, there, waves, blast, returns, &mut hear);
     if let Some(trail) = &round.trail {
         let flight = Flight::of(shot, site, shot.muzzle);
         ring_of_bullet(
@@ -2165,7 +2202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hangar_is_open_behind_only_without_a_back_wall() {
+    fn a_front_hears_of_the_back_wall_when_sound_has_been_there() {
         let hangar = |back| {
             boxed(
                 [0.0; 3],
@@ -2182,10 +2219,18 @@ mod tests {
             )
         };
         let gate = [3.0, -24.0, 0.0];
-        let depth = Site::new(hangar(None)).open_behind(gate);
-        assert!(depth.is_some_and(|d| (d - 24.0).abs() < 0.5), "{depth:?}");
-        assert_eq!(Site::new(hangar(Some(30.0))).open_behind(gate), None);
-        assert_eq!(field().open_behind(gate), None);
+        let front = |around| Site::new(around).front(gate);
+        for (back, metres) in [
+            (None, f32::INFINITY),
+            (Some(290.0), 604.0),
+            (Some(30.0), 84.0),
+        ] {
+            let front = front(hangar(back)).unwrap();
+            assert!((front.depth - 24.0).abs() < 0.5, "{}", front.depth);
+            let sound = front.returns * air::SOUND_SPEED as f32;
+            assert!(sound >= 0.97 * metres && sound <= 1.03 * metres, "{sound}");
+        }
+        assert!(field().front(gate).is_none());
 
         // Straight behind the gun there is a window in the back wall.
         let mut around = hangar(Some(9.0));
@@ -2193,7 +2238,57 @@ mod tests {
             .max_by(|a, b| direction(*a)[1].total_cmp(&direction(*b)[1]))
             .unwrap();
         around.hits[behind] = None;
-        assert_eq!(Site::new(around).open_behind(gate), None);
+        let returns = front(around).unwrap().returns * air::SOUND_SPEED as f32;
+        assert!((returns - 42.0).abs() < 2.0, "{returns}");
+    }
+
+    #[test]
+    fn what_a_far_back_wall_sends_out_of_the_front_comes_when_it_is_there() {
+        let mut round = round(Muzzle::Bare);
+        round.trail = None;
+        let gun = [0.0, 36.0, 0.0];
+        let ringing = |back| {
+            let hangar = Site::new(boxed(
+                gun,
+                [
+                    Some(12.0),
+                    Some(8.0),
+                    back,
+                    Some(24.0),
+                    Some(6.0),
+                    Some(1.6),
+                ],
+                Material::Metal,
+                Material::Concrete,
+            ));
+            let gate = Between::Opening {
+                at: [0.0, 12.0, 0.0],
+                wide: 6.0,
+                tall: [Some(1.6), Some(2.0)],
+                shared: 0.0,
+            };
+            let shot = Shot {
+                around: Some(Beyond {
+                    site: &hangar,
+                    number: 0,
+                }),
+                ..shot(&round, gun, [0.0, 1.0, 0.0], false)
+            };
+            let to_the_lines = |voice: Voice| match voice.into {
+                Destination::Beyond { gains, .. } => {
+                    Some((voice.at / f64::from(OUTPUT_RATE), gains[1]))
+                }
+                _ => None,
+            };
+            let sent: Vec<_> = (voices(&shot, &field(), &gate).into_iter())
+                .filter_map(to_the_lines)
+                .collect();
+            sent
+        };
+        let (open, shut) = (ringing(None), ringing(Some(30.0)));
+        assert_eq!((open.len(), shut.len()), (1, 2), "{open:?} {shut:?}");
+        let louder = shut[1].1 / shut[0].1;
+        assert!(shut[1].0 - shut[0].0 > 0.05 && louder > 0.7, "{shut:?}");
     }
 
     #[test]
