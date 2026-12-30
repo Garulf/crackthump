@@ -11,6 +11,7 @@ pub mod blast;
 pub mod cartridge;
 mod ears;
 pub mod gas;
+pub mod head;
 pub mod interior;
 pub mod mixer;
 pub mod pace;

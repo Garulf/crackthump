@@ -19,7 +19,7 @@ use crackthump::blast::{self, Directivity};
 use crackthump::cartridge::{self, Cartridge};
 use crackthump::gas::RATE;
 use crackthump::interior::{NOMINAL, burn, calibrate};
-use crackthump::mixer::{Bands, Crossover, Destination, Mixer, OUTPUT_RATE, Place, Voice};
+use crackthump::mixer::{Bands, Crossover, Mixer, OUTPUT_RATE, Place, Voice};
 use crackthump::rng::Rng;
 use crackthump::scene::{Beyond, Head, Listener, Round, Shot, Site, aged_for, compose};
 use crackthump::shockwave;
@@ -1610,9 +1610,7 @@ fn head_all_round(gun: Vec3) -> [f64; 3] {
     let from = gun.map(|x| x / exact::metres(gun) as f32);
     let head = Head::new(&listener());
     let energy = |from: Vec3| -> [f64; 3] {
-        let Destination::Ears(ears) = head.ears(from, [1.0; 3]) else {
-            panic!("a head has ears");
-        };
+        let ears = head.ears(from, [1.0; 3]).ears().expect("a head has ears");
         std::array::from_fn(|b| ears.iter().map(|(_, g)| f64::from(g[b]).powi(2)).sum())
     };
     let here = energy(from);

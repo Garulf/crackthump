@@ -10,6 +10,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::air;
 use crate::ears::Ears;
+use crate::head::{self, EachEar};
 use crate::pace::Pace;
 use crate::room::{RINGS_AFTER, Room};
 
@@ -64,8 +65,15 @@ pub struct Voice {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Destination {
-    /// Each ear's lateness in seconds and gain per band.
-    Ears([(f32, [f32; 3]); 2]),
+    /// Two microphones for ears.
+    Ears(EachEar),
+    /// The ears of a head, as [`head::ears`] has it: from which side, and at
+    /// which pace of the world it is thought to come in.
+    Head {
+        side: f32,
+        gains: [f32; 3],
+        pace: f32,
+    },
     /// The reverberation of the place.
     Place([f32; 3]),
     /// That of the place the gun is in, heard from outside it.
@@ -80,10 +88,21 @@ pub enum Destination {
 }
 
 impl Destination {
+    /// What each ear gets, when it comes to the ears at once.
+    pub fn ears(&self) -> Option<EachEar> {
+        match *self {
+            Self::Ears(ears) => Some(ears),
+            Self::Head { side, gains, pace } => Some(head::ears(side, gains, pace)),
+            Self::Place(_) | Self::Beyond { .. } => None,
+        }
+    }
+
     fn loud(&self) -> f32 {
         let top = |gains: &[f32; 3]| gains.iter().copied().fold(0.0, f32::max);
         match self {
-            Self::Ears(ears) => ears.iter().map(|(_, gains)| top(gains)).fold(0.0, f32::max),
+            Self::Ears(_) | Self::Head { .. } => (self.ears().iter().flatten())
+                .map(|(_, gains)| top(gains))
+                .fold(0.0, f32::max),
             Self::Place(gains) => top(gains),
             Self::Beyond { gains, ears, .. } => {
                 top(gains) * ears.iter().map(top).fold(0.0, f32::max)
@@ -167,6 +186,8 @@ impl Crossover {
 /// A voice worked out for the mixer to take up at once.
 pub struct Playing {
     voice: Voice,
+    /// For a voice that comes to the ears, what each gets.
+    ears: EachEar,
     bands: [Bands; 2],
     /// The most it can come to, Pa: at an ear, or what a place is sent.
     loud: f32,
@@ -184,24 +205,46 @@ impl Playing {
         self.voice.at += frames;
     }
 
+    /// It comes in at `pace`: when that is not the one it was thought to, a
+    /// head is another for it.
+    fn arrive(&mut self, pace: f32, crossover: &Crossover) {
+        const ALIKE: f32 = 1.1;
+        self.pace = pace;
+        if let Destination::Head {
+            side,
+            gains,
+            pace: thought,
+        } = self.voice.into
+            && (pace > ALIKE * thought || thought > ALIKE * pace)
+        {
+            self.ears = fitted(crossover, head::ears(side, gains, pace));
+        }
+    }
+
     /// What it drowns others with. What a place is sent does not tell how loud
     /// that place will ring for the listener.
     fn drowns(&self) -> f32 {
         match self.voice.into {
-            Destination::Ears(_) => self.loud,
+            Destination::Ears(_) | Destination::Head { .. } => self.loud,
             Destination::Place(_) | Destination::Beyond { .. } => 0.0,
         }
     }
 }
 
+static OURS: LazyLock<Crossover> = LazyLock::new(|| Crossover::at(f64::from(OUTPUT_RATE)));
+
+fn fitted(crossover: &Crossover, ears: EachEar) -> EachEar {
+    ears.map(|(late, gains)| (late, crossover.fit(gains)))
+}
+
 impl From<Voice> for Playing {
     fn from(mut voice: Voice) -> Self {
-        static OURS: LazyLock<Crossover> = LazyLock::new(|| Crossover::at(f64::from(OUTPUT_RATE)));
         let crossover = &*OURS;
         let loud = voice.wave.peak * voice.into.loud();
         let fit = |gains: &mut [f32; 3]| *gains = crossover.fit(*gains);
+        let ears = fitted(crossover, voice.into.ears().unwrap_or_default());
         match &mut voice.into {
-            Destination::Ears(ears) => ears.iter_mut().for_each(|(_, gains)| fit(gains)),
+            Destination::Ears(_) | Destination::Head { .. } => {}
             Destination::Place(gains) => fit(gains),
             Destination::Beyond { gains, ears, .. } => {
                 fit(gains);
@@ -212,6 +255,7 @@ impl From<Voice> for Playing {
             loud,
             pace: 1.0,
             voice,
+            ears,
             bands: [Bands::default(); 2],
         }
     }
@@ -356,7 +400,7 @@ impl Mixer {
             let Some(Coming(mut faintest)) = self.coming.pop() else {
                 break;
             };
-            faintest.pace = self.pace.now();
+            faintest.arrive(self.pace.now(), &self.crossover);
             if faintest.loud >= DROWNED * strongest {
                 if self.playing.len() < MOST_VOICES {
                     self.playing.push(faintest);
@@ -505,8 +549,8 @@ impl Playing {
         let wave = &self.voice.wave[..];
         let bands = &mut self.bands;
         match self.voice.into {
-            Destination::Ears(ears) => {
-                for (ear, (late, gains)) in ears.into_iter().enumerate() {
+            Destination::Ears(_) | Destination::Head { .. } => {
+                for (ear, (late, gains)) in self.ears.into_iter().enumerate() {
                     let begin = begin - self.pace * late * OUTPUT_RATE as f32 * PER_FRAME;
                     read(wave, begin, block.len(), |i, x| {
                         block[i][ear] += crossover.weigh(&mut bands[ear], x, gains);
@@ -1108,6 +1152,30 @@ mod tests {
         };
         let apart = peak(1) as i64 - peak(0) as i64;
         assert!((apart - 31).abs() <= 10, "{apart} frames");
+    }
+
+    /// Fired at the full pace and heard in slow motion, it is shaded as a sound
+    /// that slow.
+    #[test]
+    fn the_head_shades_a_voice_as_it_comes_in() {
+        let heard = |thought: f32| {
+            let mut mixer = Mixer::microphone();
+            let mut out = vec![[0.0f32; 2]; 48_000];
+            mixer.set_pace(0.1);
+            mixer.render(&mut out);
+            mixer.play(Voice {
+                wave: click(),
+                at: mixer.now() as f64 + 100.0,
+                into: Destination::Head {
+                    side: 1.0,
+                    gains: [1.0; 3],
+                    pace: thought,
+                },
+            });
+            mixer.render(&mut out);
+            out
+        };
+        assert_eq!(heard(1.0), heard(0.1));
     }
 
     #[test]

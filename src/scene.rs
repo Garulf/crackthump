@@ -10,6 +10,7 @@ use crate::air;
 use crate::arsenal::{Gun, Muzzle};
 use crate::blast::{self, Directivity};
 use crate::gas::RATE;
+use crate::head;
 use crate::interior::Burn;
 use crate::mixer::{Destination, OUTPUT_RATE, Place, Voice, Wave};
 use crate::rng::Rng;
@@ -846,9 +847,7 @@ fn ringing_out(
             });
         }
     }
-    let Destination::Ears(ears) = head.ears(mouth.from, [1.0; 3]) else {
-        return;
-    };
+    let ears = head::ears(dot(mouth.from, head.right), [1.0; 3], head.pace);
     play(Voice {
         wave: (shot.round).smeared(2.0 * site.room.mean_path / air::SOUND_SPEED as f32),
         at: since + f64::from(tail.sent * OUTPUT_RATE as f32),
@@ -987,19 +986,13 @@ fn unsteady(gains: [f32; 3], distance: f32, rng: &mut Rng) -> [f32; 3] {
     })
 }
 
-/// Two ears on a rigid ball: Woodworth's lateness and Brown and Duda's
-/// shadow.
-///
-/// Slow motion slows the sound, not the head: it takes the wave as low as it
-/// is heard, and is as long as ever in passing it on.
+/// Which way the listener's head is turned.
 pub struct Head {
     right: Vec3,
     pace: f32,
 }
 
 impl Head {
-    const RADIUS: f32 = 0.0875;
-
     pub fn new(listener: &Listener) -> Self {
         Self {
             right: listener.right,
@@ -1008,24 +1001,11 @@ impl Head {
     }
 
     pub fn ears(&self, from: Vec3, gains: [f32; 3]) -> Destination {
-        let side = dot(from, self.right).clamp(-1.0, 1.0);
-        Destination::Ears([-1.0f32, 1.0].map(|ear| {
-            let towards = ear * side;
-            let angle = towards.acos();
-            let late = Self::RADIUS / air::SOUND_SPEED as f32
-                * if towards > 0.0 {
-                    1.0 - towards
-                } else {
-                    1.0 + angle - std::f32::consts::FRAC_PI_2
-                };
-            let treble = 1.05 + 0.95 * (angle * 180.0 / 150.0).cos();
-            let corner = 2.0 * air::SOUND_SPEED as f32 / Self::RADIUS / std::f32::consts::TAU;
-            let shaded = std::array::from_fn(|b| {
-                let x = self.pace * air::BANDS_HZ[b] as f32 / corner;
-                gains[b] * ((1.0 + (treble * x).powi(2)) / (1.0 + x * x)).sqrt()
-            });
-            (late, shaded)
-        }))
+        Destination::Head {
+            side: dot(from, self.right),
+            gains,
+            pace: self.pace,
+        }
     }
 }
 
@@ -1190,8 +1170,8 @@ mod tests {
                 &field(),
                 &Head::new(&listener()),
                 &mut |v| {
-                    if let Destination::Ears(ears) = v.into {
-                        loud += ears[0].1[2];
+                    if let Destination::Head { gains, .. } = v.into {
+                        loud += gains[2];
                     }
                 },
             );
@@ -1520,7 +1500,7 @@ mod tests {
                 let mut rings = 0;
                 for voice in voices(&shot, &hall, &between) {
                     let first = match voice.into {
-                        Destination::Ears(_) => voice.at,
+                        Destination::Head { .. } => voice.at,
                         _ => {
                             rings += 1;
                             voice.at + f64::from(shortest * OUTPUT_RATE as f32)
@@ -1574,11 +1554,11 @@ mod tests {
             ringing_out(&shot, &listener(), &wall, theirs, &head, &mut |v| {
                 voices.push(v)
             });
-            voices.retain(|v| matches!(v.into, Destination::Ears(_)));
+            voices.retain(|v| matches!(v.into, Destination::Head { .. }));
             let first = voices.iter().map(|v| v.at).fold(f64::INFINITY, f64::min);
             assert!(first > frames(12.0 + deep) - 1.0, "{first}");
             let energy = |v: &Voice| match v.into {
-                Destination::Ears(ears) => ears[0].1[1].powi(2),
+                Destination::Head { gains, .. } => gains[1].powi(2),
                 _ => 0.0,
             };
             voices.iter().map(energy).sum::<f32>()
@@ -1623,36 +1603,13 @@ mod tests {
     fn a_gun_on_the_right_is_heard_there() {
         let round = round(Muzzle::Bare);
         let shot = shot(&round, [30.0, 0.0, 0.0], [0.0, 1.0, 0.0], false);
-        let Destination::Ears([left, right]) = voices(&shot, &field(), &Between::Nothing)[0].into
-        else {
-            panic!()
-        };
+        let heard = voices(&shot, &field(), &Between::Nothing);
+        let [left, right] = heard[0].into.ears().expect("it comes to the ears");
         assert!(
             right.0 < left.0 && (left.0 - right.0) < 0.8e-3,
             "{left:?} {right:?}"
         );
         assert!(right.1[2] > 3.0 * left.1[2]);
-    }
-
-    #[test]
-    fn slow_motion_does_not_make_the_head_bigger() {
-        let ears = |pace| {
-            let listener = Listener { pace, ..listener() };
-            let Destination::Ears(ears) = Head::new(&listener).ears([1.0, 0.0, 0.0], [1.0; 3])
-            else {
-                panic!()
-            };
-            ears
-        };
-        let ([left, right], [slow_left, slow_right]) = (ears(1.0), ears(0.25));
-        assert_eq!((left.0, right.0), (slow_left.0, slow_right.0));
-        let shade = |b: usize| slow_left.1[b] / left.1[b];
-        assert!(
-            shade(2) > 1.5 && shade(0) < 1.2,
-            "{} {}",
-            shade(2),
-            shade(0)
-        );
     }
 
     #[test]
