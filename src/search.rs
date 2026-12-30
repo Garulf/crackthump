@@ -4,8 +4,8 @@
 use std::f32::consts::{PI, TAU};
 
 use crate::acoustics::{
-    Between, Hit, LEVEL, Material, Outlook, Passage, Vec3, Way, along, dot, length, meet,
-    meet_where, sub, unit,
+    Between, Gap, Hit, LEVEL, Material, Outlook, Passage, Vec3, Way, along, dot, length, meet,
+    meet_where, round, sub, unit,
 };
 
 /// Casts rays through the world.
@@ -60,8 +60,13 @@ enum Step {
     /// faces, then nearer to the straight way.
     Pair(usize),
     Pull(usize),
+    /// The far edge and the lintel of the gap at each.
+    Jambs(usize),
     /// The pair that led there last time.
     LastPair,
+    /// Round what stands before an end of the wall that only one side sees: the
+    /// gun's, then the listener's.
+    Onward(usize),
     Tighten(usize),
     /// Along it to the corner that it goes round, from either end.
     ToCorner(usize),
@@ -112,15 +117,18 @@ struct Front {
 /// Two bends one after the other, where one does not lead round.
 #[derive(Clone, Copy, Default)]
 struct Pair {
+    looked: bool,
     /// Where the gun's and the listener's side of the wall end, to either hand.
     ends: [[Option<Vec3>; 2]; 2],
     /// How often it was looked whether two of those see each other.
     joins: usize,
-    /// Two that do.
+    /// Two that do, and the far edge and the lintel of the gap at each.
     bends: Option<[Vec3; 2]>,
-    /// Towards the straight way from the one that is pulled there, where it is
-    /// hidden.
-    hidden: Vec3,
+    jambs: [[Option<Vec3>; 2]; 2],
+    /// Towards the straight way from each, where it is hidden.
+    hidden: [Vec3; 2],
+    /// An end of the wall, and what stands between it and the other side.
+    before: Option<(Vec3, Hit)>,
 }
 
 #[derive(Clone)]
@@ -177,6 +185,23 @@ pub struct Search {
 
 impl Pair {
     const JOINS: usize = 13;
+    /// How far along a face its end is looked for, m.
+    const ALONG: [f32; 10] = [0.3, 0.7, 1.1, 1.5, 2.0, 2.5, 3.0, 3.6, 4.3, 5.2];
+
+    fn way(&self) -> Option<Way> {
+        let [first, last] = self.bends?;
+        let [[beyond, above], [far, lintel]] = self.jambs;
+        Some(Way {
+            bend: first,
+            second: Some(Gap {
+                bend: last,
+                beyond: far,
+                above: lintel,
+            }),
+            beyond,
+            frame: [None, above],
+        })
+    }
 }
 
 impl Search {
@@ -299,17 +324,18 @@ impl Search {
         let mut ways = [over, beside, self.other];
         let long = |way: &Option<Way>| way.map_or(f32::INFINITY, |way| self.long(way.bend));
         ways.sort_by(|a, b| long(a).total_cmp(&long(b)));
-        let around = ways[0].or_else(|| {
-            self.pair.bends.map(|[bend, second]| Way {
-                second: Some(second),
-                ..Way::by(bend)
-            })
-        });
+        let around = match (ways[0], self.pair.way()) {
+            (Some(one), Some(two)) => {
+                let loud = |way: &Way| round(self.gun, way, self.listener)[1];
+                Some(if loud(&two) > loud(&one) { two } else { one })
+            }
+            (one, two) => one.or(two),
+        };
         let is_other =
             |way: &Way| !around.is_some_and(|first| self.is_same_side(first.bend, way.bend));
         Between::Wall {
             around,
-            other: ways[1..].iter().flatten().copied().find(is_other),
+            other: ways.iter().flatten().copied().find(is_other),
             shared: self.shared,
             thickness: front.thickness,
             material: front.material,
@@ -623,12 +649,7 @@ impl Search {
                 self.beside = self.nearest_in_sight(look)?;
                 match self.beside {
                     Some(_) => Step::Tighten(0),
-                    None if self.over.is_none()
-                        && self.front.is_some_and(|f| f.thickness > 0.1) =>
-                    {
-                        Step::Pair(0)
-                    }
-                    None => Step::Edges(0),
+                    None => Step::Pair(0),
                 }
             }
             Step::LastPair => {
@@ -638,12 +659,20 @@ impl Search {
                     && let Some(second) = way.second
                     && self.still_leads(look, Some(way))?
                 {
-                    self.pair.bends = Some([way.bend, second]);
+                    self.pair.bends = Some([way.bend, second.bend]);
+                    let first = [way.beyond, way.frame[1]];
+                    self.pair.jambs = [first, [second.beyond, second.above]];
+                    self.after_pair()
+                } else {
+                    Step::Onward(0)
                 }
-                Step::Edges(0)
             }
+            Step::Onward(i) => self.go_onward(look, i)?,
+            Step::Pair(0) if self.pair.looked || !self.is_a_detour() => self.after_pair(),
             Step::Pair(i) => self.pair_up(look, i)?,
             Step::Pull(i) => self.pull_pair(look, i)?,
+            Step::Jambs(i) => self.jambs(look, i)?,
+            Step::Tighten(0) if !self.pair.looked && self.is_a_detour() => Step::Pair(0),
             Step::Tighten(i) => {
                 const TIMES: usize = 2;
                 let is_close = self.tighten(look)?;
@@ -772,11 +801,10 @@ impl Search {
     /// Looks for the ends of the wall's two faces, each from its own side, and
     /// whether any two of them see each other: 40 rays and [`Pair::JOINS`] at most.
     fn pair_up<L: Look>(&mut self, look: &mut L, i: usize) -> Result<Step, L::Error> {
-        /// How far along the faces, m.
-        const ALONG: [f32; 10] = [0.3, 0.7, 1.1, 1.5, 2.0, 2.5, 3.0, 3.6, 4.3, 5.2];
         let Some(front) = self.front else {
-            return Ok(Step::Edges(0));
+            return Ok(self.after_pair());
         };
+        self.pair.looked = true;
         let gun = Some(self.gun);
         for (side, from) in [self.gun, self.listener].into_iter().enumerate() {
             let hit = front.faces[side];
@@ -784,7 +812,7 @@ impl Search {
             // As if the wall went on: what is seen there is past its end.
             let in_it = along(hit.point, unit(sub(hit.point, from)), 0.03);
             for (hand, sign) in [-1.0, 1.0].into_iter().enumerate() {
-                let point = along(in_it, along_it, sign * ALONG[i]);
+                let point = along(in_it, along_it, sign * Pair::ALONG[i]);
                 if self.pair.ends[side][hand].is_none() && look.look(from, point, gun)?.is_none() {
                     self.pair.ends[side][hand] = Some(point);
                 }
@@ -797,7 +825,7 @@ impl Search {
             };
             let Some(hit) = look.look(first, second, gun)? else {
                 self.pair.bends = Some([first, second]);
-                self.pair.hidden = front.faces[0].point;
+                self.pair.hidden = front.faces.map(|hit| hit.point);
                 return Ok(Step::Pull(0));
             };
             // The jamb of the nearer one is in the way: on from there next time.
@@ -811,10 +839,52 @@ impl Search {
                 return Ok(Step::LastPair);
             }
         }
-        Ok(if i + 1 < ALONG.len() {
+        Ok(if i + 1 < Pair::ALONG.len() {
             Step::Pair(i + 1)
         } else {
             Step::LastPair
+        })
+    }
+
+    /// Looks for the way on from an end that one side sees to the other, which it
+    /// is hidden from by another wall: the straight way passes that one's opening,
+    /// so both faces known are the same wall's. Two rays, then four a step.
+    fn go_onward<L: Look>(&mut self, look: &mut L, i: usize) -> Result<Step, L::Error> {
+        const STEPS: usize = Pair::ALONG.len() + 1;
+        let (side, at) = (i / STEPS, i % STEPS);
+        let Some(front) = self.front.filter(|_| side < 2) else {
+            return Ok(self.after_pair());
+        };
+        let gun = Some(self.gun);
+        let other = [self.listener, self.gun][side];
+        if at == 0 {
+            let off = |end: &Vec3| length(self.off_the_way(*end));
+            let ends = self.pair.ends[side].iter().flatten();
+            self.pair.before = match ends.copied().min_by(|a, b| off(a).total_cmp(&off(b))) {
+                Some(end) => look.look(other, end, gun)?.map(|hit| (end, hit)),
+                None => None,
+            };
+        } else if let Some((end, hit)) = self.pair.before {
+            let along_it = self.along_face(hit.normal);
+            let in_it = along(hit.point, unit(sub(end, hit.point)), 0.03);
+            for sign in [-1.0, 1.0] {
+                let point = along(in_it, along_it, sign * Pair::ALONG[at - 1]);
+                if look.look(end, point, gun)?.is_none() && look.look(other, point, gun)?.is_none()
+                {
+                    let mut bends = [end, point];
+                    let mut hidden = [front.faces[side].point, hit.point];
+                    if side == 1 {
+                        bends.reverse();
+                        hidden.reverse();
+                    }
+                    (self.pair.bends, self.pair.hidden) = (Some(bends), hidden);
+                    return Ok(Step::Pull(0));
+                }
+            }
+        }
+        Ok(match self.pair.before {
+            Some(_) => Step::Onward(i + 1),
+            None => Step::Onward((side + 1) * STEPS),
         })
     }
 
@@ -838,33 +908,84 @@ impl Search {
         const TURNS: usize = 4;
         const HALVED: usize = 3;
         const CLOSE: f32 = 0.04;
-        let (Some(mut bends), Some(front)) = (self.pair.bends, self.front) else {
-            return Ok(Step::Edges(0));
+        let Some(mut bends) = self.pair.bends else {
+            return Ok(self.after_pair());
         };
         let (side, gun) = (i / 2, Some(self.gun));
         let from = [self.gun, self.listener][side];
         for _ in 0..HALVED {
-            if length(sub(self.pair.hidden, bends[side])) < CLOSE {
+            let hidden = &mut self.pair.hidden[side];
+            if length(sub(*hidden, bends[side])) < CLOSE {
                 break;
             }
-            let point = middle(self.pair.hidden, bends[side]);
+            let point = middle(*hidden, bends[side]);
             if look.look(from, point, gun)?.is_none()
                 && look.look(point, bends[1 - side], gun)?.is_none()
             {
                 bends[side] = point;
             } else {
-                self.pair.hidden = point;
+                *hidden = point;
             }
         }
         self.pair.bends = Some(bends);
-        if i == 1 {
-            self.pair.hidden = front.faces[1].point;
-        }
         Ok(if i + 1 < TURNS {
             Step::Pull(i + 1)
         } else {
-            Step::Edges(0)
+            Step::Jambs(0)
         })
+    }
+
+    /// Where the gap ends that the way goes through at one of the bends, level
+    /// away from its edge and then up: three rays a step.
+    fn jambs<L: Look>(&mut self, look: &mut L, i: usize) -> Result<Step, L::Error> {
+        /// A gap wider than this is as good as open, m.
+        const WIDE: f32 = 3.0;
+        const INTO_IT: f32 = 0.05;
+        let Some([first, last]) = self.pair.bends else {
+            return Ok(self.after_pair());
+        };
+        let (side, up, gun) = (i / 2, i % 2 == 1, Some(self.gun));
+        let (from, bend, to) = [(self.gun, first, last), (first, last, self.listener)][side];
+        let away = if up {
+            [0.0, 0.0, 1.0]
+        } else {
+            let [x, y, _] = sub(bend, self.pair.hidden[side]);
+            unit([x, y, 0.0])
+        };
+        let hit = look.look(bend, along(bend, away, WIDE), gun)?;
+        self.pair.jambs[side][usize::from(up)] = match hit {
+            Some(hit) => {
+                let past = along(hit.point, away, INTO_IT);
+                let through = unit(sub(to, from));
+                let faces =
+                    |hit: Option<Hit>| hit.is_some_and(|h| dot(h.normal, through).abs() > 0.5);
+                (faces(look.look(from, past, gun)?) || faces(look.look(to, past, gun)?))
+                    .then_some(hit.point)
+            }
+            None => None,
+        };
+        Ok(if i < 3 {
+            Step::Jambs(i + 1)
+        } else {
+            self.after_pair()
+        })
+    }
+
+    /// Whether the ways round one edge are so much longer than the straight one
+    /// that one round two may be louder, or there are none.
+    fn is_a_detour(&self) -> bool {
+        const DETOUR: f32 = 2.0;
+        let near = length(sub(self.listener, self.gun)) + DETOUR;
+        let over = self.over.map(|way| way.bend);
+        !(self.beside.iter().chain(&over)).any(|way| self.long(*way) < near)
+    }
+
+    /// On with the way round one edge, if there is one.
+    fn after_pair(&self) -> Step {
+        match self.beside {
+            Some(_) => Step::Tighten(0),
+            None => Step::Edges(0),
+        }
     }
 
     fn finish(&mut self) -> Step {
@@ -925,8 +1046,8 @@ impl Search {
         if let Some(last) = second {
             let gun = Some(self.gun);
             return Ok(look.look(self.gun, bend, gun)?.is_none()
-                && look.look(bend, last, gun)?.is_none()
-                && look.look(self.listener, last, gun)?.is_none());
+                && look.look(bend, last.bend, gun)?.is_none()
+                && look.look(self.listener, last.bend, gun)?.is_none());
         }
         let outwards = unit(self.off_the_way(bend));
         let point = beyond.map_or(along(bend, outwards, BESIDE), |far| middle(bend, far));
@@ -1601,7 +1722,7 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acoustics::{level, round, through};
+    use crate::acoustics::{level, through};
     use crate::scene::past_the_edges;
 
     /// Walls, all as `high`, seen from above.
@@ -2133,7 +2254,10 @@ mod tests {
         let mut extra = 0;
         while !search.done() {
             let before = plan.rays;
-            let trying = matches!(search.step, Step::Pair(_) | Step::Pull(_) | Step::LastPair);
+            let trying = matches!(
+                search.step,
+                Step::Pair(_) | Step::Pull(_) | Step::Jambs(_) | Step::LastPair | Step::Onward(_)
+            );
             search.step(&mut plan, &view).unwrap();
             assert!(plan.rays - before <= 8);
             if trying {
@@ -2148,7 +2272,7 @@ mod tests {
         else {
             panic!("no way through the doors: {found:?}");
         };
-        let last = way.second.expect("one bend cannot reach both doors");
+        let last = way.second.expect("one bend cannot reach both doors").bend;
         for (from, to) in [(gun, way.bend), (way.bend, last), (last, listener)] {
             assert!(plan.look(from, to, None).unwrap().is_none(), "{way:?}");
         }
@@ -2161,6 +2285,46 @@ mod tests {
             matches!(closed, Between::Wall { around: None, .. }),
             "{closed:?}"
         );
+    }
+
+    /// The straight way goes through one of the doors, and only the other's wall is
+    /// in it.
+    #[test]
+    fn a_door_that_the_straight_way_goes_through_is_found_round() {
+        let wall = |y: f32, thick: f32, [left, right]: [f32; 2]| {
+            let deep = [y, y + thick];
+            [
+                [[-40.0, left], deep, [-40.0, 40.0]],
+                [[right, 40.0], deep, [-40.0, 40.0]],
+                [[left, right], deep, [2.1, 40.0]],
+            ]
+        };
+        let plan = |thick, far| Plan {
+            window: None,
+            walls: vec![],
+            blocks: [wall(0.0, thick, [1.0, 2.0]), wall(2.0, thick, far)].concat(),
+            high: 0.0,
+            rays: 0,
+        };
+        for (mut plan, from) in [
+            (plan(0.2, [0.8, 1.9]), 2.4),
+            (plan(0.5, [0.0, 1.1]), 0.6),
+            (plan(0.02, [-1.4, -0.3]), 0.0),
+        ] {
+            let listener = [-2.0, -5.0, 1.6];
+            let mut last: Option<[f32; 3]> = None;
+            for i in 0..14 {
+                let gun = [from + 0.05 * i as f32, 4.0, 1.4];
+                plan.rays = 0;
+                let way = plan.search(&mut Search::new(gun, listener));
+                assert!(plan.rays - LEVEL < 260, "{}", plan.rays);
+                let now = round_edges(gun, listener, &way).map(|p| 20.0 * p.max(1e-3).log10());
+                if let Some(last) = last.replace(now) {
+                    let step = (0..3).map(|b| (now[b] - last[b]).abs()).fold(0.0, f32::max);
+                    assert!(step < 9.0, "{gun:.2?}: {last:.1?} {now:.1?} {way:.2?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2385,8 +2549,10 @@ mod tests {
                 "fence" => 12.0,
                 // Straight below the gun, from its front to its ends.
                 "balcony" => 7.5,
-                // Where it would have to bend at both doors: one bend is looked for.
-                "two doors" => 15.0,
+                // From behind both doors to behind one, and to where a third edge is
+                // in the way.
+                "two doors" => 10.5,
+                "stairs" => 7.0,
                 _ => 5.5,
             };
             if worst > most {

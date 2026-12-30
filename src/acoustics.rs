@@ -212,13 +212,23 @@ pub enum Between {
     },
 }
 
+/// The gap that a way goes through at its second bend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gap {
+    /// Right by the edge that it bends round.
+    pub bend: Vec3,
+    /// The far edge, if that is near, and the lintel.
+    pub beyond: Option<Vec3>,
+    pub above: Option<Vec3>,
+}
+
 /// A way round what is between.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Way {
     /// Where it bends, right by an edge.
     pub bend: Vec3,
     /// Where it bends again, for a gun behind one door after the other.
-    pub second: Option<Vec3>,
+    pub second: Option<Gap>,
     /// The far edge of the gap that it goes through, if that is narrow.
     pub beyond: Option<Vec3>,
     /// What the gap ends at across that: a window's sill and lintel.
@@ -238,7 +248,7 @@ impl Way {
 
     /// The last bend before the listener.
     pub fn last(&self) -> Vec3 {
-        self.second.unwrap_or(self.bend)
+        self.second.map_or(self.bend, |gap| gap.bend)
     }
 
     /// How long it is, m.
@@ -405,15 +415,22 @@ pub fn diffraction(gun: Vec3, edge: Vec3, listener: Vec3) -> [f32; 3] {
 /// side of those.
 pub(crate) fn round(gun: Vec3, way: &Way, listener: Vec3) -> [f32; 3] {
     let straight = length(sub(listener, gun));
-    if let Some(last) = way.second {
-        let first = way.bend;
-        let (a, b) = (
-            diffraction(gun, first, last),
-            diffraction(first, last, listener),
-        );
+    if let Some(gap) = way.second {
+        let (first, last) = (way.bend, gap.bend);
+        let second = Way {
+            beyond: gap.beyond,
+            frame: [None, gap.above],
+            ..Way::by(last)
+        };
+        let alone = Way {
+            second: None,
+            ..*way
+        };
+        let (a, b) = (round(gun, &alone, last), round(first, &second, listener));
+        let both = one_after_the_other(gun, first, last, listener);
         // Each has got weaker with its own distance: together they do so once.
         let once = length(sub(last, gun)) * length(sub(listener, first)) / straight.max(1e-3);
-        return std::array::from_fn(|i| a[i] * b[i] * once);
+        return std::array::from_fn(|i| a[i] * b[i] * both[i] * once);
     }
     let long = way.long(gun, listener);
     let beside = |edge, long| Edge::new(gun, edge, listener, long, false);
@@ -425,6 +442,33 @@ pub(crate) fn round(gun: Vec3, way: &Way, listener: Vec3) -> [f32; 3] {
         above,
     ])
     .map(|part| part / straight.max(1e-3))
+}
+
+/// What two edges near each other leave against what each would alone, the first
+/// for a listener at the second and the second for a gun at the first.
+///
+/// The Fresnel integral over both openings at once has two ends: right behind
+/// the edges it is the share of a quadrant in two waves that go together by the
+/// part `alike`, more when the way bends the same way twice and less when it
+/// bends back; deep in the shadow only what the wave spreads between them is left.
+/// In between, within 1 dB on the mean of the integral itself.
+fn one_after_the_other(gun: Vec3, first: Vec3, last: Vec3, listener: Vec3) -> [f32; 3] {
+    const DEEP: f32 = 1.7;
+    const MIDDLES_HZ: [f32; 3] = [245.0, 1449.0, 7937.0];
+    let [before, between, after] = [sub(first, gun), sub(last, first), sub(listener, last)];
+    let [a, b, c] = [before, between, after].map(|way| length(way).max(1e-3));
+    let alike = (a * c / ((a + b) * (b + c))).sqrt();
+    let spread = (1.0 - alike * alike).max(1e-6).sqrt();
+    let turn = |from: Vec3, to: Vec3| unit(sub(unit(to), unit(from)));
+    let same_way = dot(turn(before, between), turn(between, after));
+    let touching = 1.0 + same_way * alike.asin() * std::f32::consts::FRAC_2_PI;
+    let longer = |over: f32, straight: Vec3| (over - length(straight)).max(0.0).sqrt();
+    let off = longer(a + b, sub(last, gun)) + longer(b + c, sub(listener, first));
+    MIDDLES_HZ.map(|hz| {
+        let wave = air::SOUND_SPEED as f32 / hz;
+        let near = 1.0 / (1.0 + DEEP * 2.0 * off / (wave.sqrt() * spread));
+        near * touching + (1.0 - near) * spread
+    })
 }
 
 /// The part of the pressure that an edge beside the straight way from the gun to
@@ -525,26 +569,28 @@ pub fn boxed(
 mod tests {
     use super::*;
 
+    /// Against the Fresnel integral over both openings at once, over that over
+    /// each of them, dB: over two edges, and over one and under the next.
     #[test]
-    fn two_edges_spread_once_and_sound_the_same_in_reverse() {
-        let gun = [-10.0, 0.0, 0.0];
-        let listener = [20.0, 0.0, 0.0];
-        let pair = |a, b| Way {
-            second: Some([b, 1.0, 0.0]),
-            ..Way::by([a, 1.0, 0.0])
-        };
-        let forward = round(gun, &pair(0.0, 10.0), listener);
-        let reverse = round(listener, &pair(10.0, 0.0), gun);
-        // Double Fresnel integral over two half planes 1 m above the
-        // direct line at 10 and 20 m, without rigid-screen images, dB.
-        for ((a, b), reference) in forward
-            .into_iter()
-            .zip(reverse)
-            .zip([-15.34, -22.18, -33.34])
-        {
-            assert!((a - b).abs() < 1e-6);
-            let db = 20.0 * (30.0 * a).log10();
-            assert!((db - reference).abs() < 2.0, "{db}");
+    fn two_edges_leave_what_the_integral_over_both_does() {
+        for ([a, b, c], [first, last], reference) in [
+            ([10.0, 10.0, 10.0], [1.0, 1.0], [1.2, 0.2, -1.0]),
+            ([10.0, 0.2, 10.0], [2.0, 2.0], [-1.3, -6.5, -11.1]),
+            ([3.0, 20.0, 5.0], [1.0, 0.5], [0.4, 0.0, -0.2]),
+            ([2.0, 1.0, 30.0], [0.5, 0.5], [2.1, 0.0, -2.6]),
+            ([10.0, 2.0, 10.0], [0.3, -0.3], [-7.2, -6.1, -5.7]),
+            ([5.0, 2.0, 7.0], [0.0, -0.8], [-5.2, -4.4, -4.1]),
+            ([4.0, 0.5, 4.0], [0.05, -0.05], [-9.8, -9.1, -8.0]),
+        ] {
+            let (gun, listener) = ([-a, 0.0, 0.0], [b + c, 0.0, 0.0]);
+            let bends = [[0.0, first, 0.0], [b, last, 0.0]];
+            let there = one_after_the_other(gun, bends[0], bends[1], listener);
+            let back = one_after_the_other(listener, bends[1], bends[0], gun);
+            for ((there, back), reference) in there.into_iter().zip(back).zip(reference) {
+                assert!((there - back).abs() < 1e-3 * there, "{there} {back}");
+                let db = 20.0 * there.log10();
+                assert!((db - reference).abs() < 2.0, "{db} against {reference}");
+            }
         }
     }
 
