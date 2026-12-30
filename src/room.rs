@@ -36,6 +36,38 @@ pub const AXES: [Vec3; 6] = [
 /// So much of a way of length 1 goes up or down at most when it is nearly level.
 const LEVEL: f32 = 0.15;
 
+/// How much sound goes nearly level, by the way: the parts of its energy along x,
+/// along both and along y, that is alike to both ends of a line and whichever way
+/// the axes are turned. A `way` gets `way * self * way`, 1 of sound that goes all
+/// ways alike.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Level([f32; 3]);
+
+impl Level {
+    const EVEN: Self = Self([1.0, 0.0, 1.0]);
+
+    fn add(&mut self, [x, y, _]: Vec3, energy: f32) {
+        for (sum, part) in self.0.iter_mut().zip([x * x, x * y, y * y]) {
+            *sum += part * energy;
+        }
+    }
+
+    /// Of `whole` that goes any way.
+    fn of(self, whole: f32) -> Self {
+        if whole > 0.0 {
+            // Half of what goes level is along each axis.
+            Self(self.0.map(|part| 2.0 * part / (LEVEL * whole)))
+        } else {
+            Self::EVEN
+        }
+    }
+
+    fn along(&self, [x, y, _]: Vec3) -> f32 {
+        let [xx, xy, yy] = self.0;
+        x * x * xx + 2.0 * x * y * xy + y * y * yy
+    }
+}
+
 /// How much of `way` is along each of [`AXES`].
 fn shares(way: Vec3) -> [f32; 6] {
     AXES.map(|axis| dot(axis, way).max(0.0).powi(2))
@@ -55,11 +87,10 @@ pub struct Room {
     /// Which way the sound of each bin set out: the shares that went along
     /// each of [`AXES`].
     pub set_out: [[f32; 6]; BINS],
-    /// How much of it goes nearly level along the first four of [`AXES`] when it
-    /// is heard, against as much going all ways alike; last that of all that
-    /// comes after [`RINGS_AFTER`]. In a flat place that meets the fewest
-    /// surfaces, and it is what gets out by a door to someone far off.
-    pub level: [[f32; 4]; BINS + 1],
+    /// What of it goes nearly level when it is heard, before and after
+    /// [`RINGS_AFTER`]. In a flat place that meets the fewest surfaces, and it is
+    /// what gets out by a door to someone far off.
+    pub level: [Level; 2],
     /// The energy of all that comes after [`RINGS_AFTER`].
     pub ringing: [f32; 3],
     /// How long after that it comes on average, s.
@@ -196,14 +227,8 @@ impl Room {
     /// How much of what is heard `after` a shot goes `way`, against as much going
     /// all ways alike: energy.
     pub fn goes(&self, way: Vec3, after: f32) -> f32 {
-        /// A few rays alone in a bin would tell of more.
-        const MOST: f32 = 4.0;
-        let bin = ((after / BIN) as usize).min(BINS);
-        let shares = shares(way);
-        let upright = shares[4] + shares[5];
-        let level = self.level[bin].iter().zip(shares);
-        let along = level.map(|(there, share)| there.min(MOST) * share);
-        along.sum::<f32>() + upright
+        let is_late = after >= RINGS_AFTER;
+        self.level[usize::from(is_late)].along(way) + way[2] * way[2]
     }
 
     pub const OPEN: Self = Self {
@@ -211,7 +236,7 @@ impl Room {
         mean_path: 40.0,
         early: [[0.0; 3]; BINS],
         set_out: [[1.0 / 6.0; 6]; BINS],
-        level: [[1.0; 4]; BINS + 1],
+        level: [Level::EVEN; 2],
         ringing: [0.0; 3],
         lateness: [0.05; 3],
     };
@@ -266,14 +291,7 @@ impl Room {
                 let energy: f32 = heard.early[i].iter().sum();
                 heard.set_out[i].map(|x| x / energy.max(f32::MIN_POSITIVE))
             }),
-            level: heard.level.map(|(level, whole)| {
-                if whole > 0.0 {
-                    // A quarter of the level ways are along each axis.
-                    level.map(|along| 4.0 * along / (LEVEL * whole))
-                } else {
-                    [1.0; 4]
-                }
-            }),
+            level: heard.level.map(|(level, whole)| level.of(whole)),
             ringing: heard.late.map(share),
             lateness: std::array::from_fn(|b| {
                 if heard.late[b] > 0.0 {
@@ -488,9 +506,9 @@ struct Heard {
     early: [[f32; 3]; BINS],
     /// The energy over all bands by the way it set out.
     set_out: [[f32; 6]; BINS],
-    /// What of it was going nearly level along each of the first four of
-    /// [`AXES`], and all of it; last of all that came later.
-    level: [([f32; 4], f32); BINS + 1],
+    /// What was going nearly level and all of it, before and after
+    /// [`RINGS_AFTER`].
+    level: [(Level, f32); 2],
     late: [f32; 3],
     /// The late energy times how long after [`RINGS_AFTER`] it came.
     moment: [f32; 3],
@@ -506,7 +524,7 @@ impl Heard {
             lost_per_m: air::BANDS_HZ.map(|f| air::absorption_db_per_m(f) as f32 / 4.343),
             early: [[0.0; 3]; BINS],
             set_out: [[0.0; 6]; BINS],
-            level: [Default::default(); BINS + 1],
+            level: Default::default(),
             late: [0.0; 3],
             moment: [0.0; 3],
             bounces_per_m: 0.0,
@@ -525,17 +543,16 @@ impl Heard {
         if chord <= 0.0 {
             return;
         }
-        let is_level = way[2].abs() < LEVEL;
-        let along = shares(way);
+        let goes = way;
         let way = ray.flown + nearest.max(0.0);
         let when = way / air::SOUND_SPEED as f32;
         let bin = (when / BIN) as usize;
         for (b, e) in ray.energy.into_iter().enumerate() {
             let came = e * (-self.lost_per_m[b] * way).exp() * chord / self.volume;
-            let (level, whole) = &mut self.level[bin.min(BINS)];
+            let (level, whole) = &mut self.level[usize::from(bin >= BINS)];
             *whole += came;
-            if is_level {
-                (level.iter_mut().zip(along)).for_each(|(sum, share)| *sum += share * came);
+            if goes[2].abs() < LEVEL {
+                level.add(goes, came);
             }
             if bin < BINS {
                 self.early[bin][b] += came;
@@ -668,6 +685,20 @@ mod tests {
         let (low, high) = (level(1.5), level(9.0));
         assert!(low > 1.3 * high, "{low} {high}");
         assert!((0.7..1.4).contains(&high), "{high}");
+    }
+
+    /// As long as two of its sides are alike, no way along them is another.
+    #[test]
+    fn a_square_place_sends_as_much_out_by_each_side() {
+        let walls = [6.0, 6.0, 6.0, 6.0, 1.5, 1.5].map(Some);
+        let room = hall(walls, Material::Concrete);
+        for after in [0.02, 0.065, 1.0] {
+            let goes = |turn: f32| room.goes([turn.cos(), turn.sin(), 0.0], after);
+            let ways = [0.0, 0.8, 1.57, 2.4, 3.14, 4.7].map(goes);
+            let most = ways.iter().copied().fold(0.0, f32::max);
+            let least = ways.iter().copied().fold(f32::MAX, f32::min);
+            assert!(least > 0.7 && most < 1.6 * least, "{after} {ways:?}");
+        }
     }
 
     #[test]
