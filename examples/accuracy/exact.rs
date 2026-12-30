@@ -22,7 +22,8 @@ impl Screen {
         (self.gun.0 + self.listener.0).hypot(self.gun.1 - self.listener.1)
     }
 
-    /// Pressure behind the screen against that without it, dB: the exact
+    /// Pressure past the screen, or with both above its edge over it, against that
+    /// without it, dB: the exact
     /// field of a point source by a rigid half plane, as an integral along
     /// the edge (Svensson, Fred and Vanderkooy 1999).
     pub fn loss_db(self, hz: f64) -> f64 {
@@ -54,6 +55,10 @@ impl Screen {
             let (sin, cos) = (k * way).sin_cos();
             (re - size * cos, im + size * sin)
         });
+        let in_sight = self.gun.1 < 0.0 && self.listener.1 < 0.0;
+        let direct = f64::from(u8::from(in_sight)) / self.straight();
+        let (sin, cos) = (k * self.straight()).sin_cos();
+        let (re, im) = (re + direct * cos, im - direct * sin);
         20.0 * (re.hypot(im) * self.straight()).log10()
     }
 }

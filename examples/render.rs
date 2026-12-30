@@ -121,12 +121,14 @@ fn takes() -> Vec<Take> {
     };
     let corner = Between::Wall {
         around: Some([8.5, 30.0, 0.0]),
+        other: None,
         shared: 0.3,
         thickness: 10.0,
         material: Material::Brick,
     };
     let next_room = Between::Wall {
         around: None,
+        other: None,
         shared: 0.0,
         thickness: 0.12,
         material: Material::Plaster,

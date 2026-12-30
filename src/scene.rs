@@ -2,8 +2,8 @@
 //! listener's ears.
 
 use crate::acoustics::{
-    Between, DIRECTIONS, Hit, Surroundings, Vec3, along, diffraction, dot, length, sub, through,
-    unit,
+    Between, DIRECTIONS, Hit, Surroundings, Vec3, along, beside, diffraction, dot, length, sub,
+    through, unit,
 };
 use crate::action;
 use crate::air;
@@ -432,7 +432,8 @@ pub fn compose(
     mut play: impl FnMut(Voice),
 ) {
     let round = shot.round;
-    let (direct, through) = ways(shot, listener, between);
+    let ways = ways(shot, listener, between);
+    let direct = &ways[0];
     let head = Head::new(listener);
     let hear =
         |wave: Wave, gains: [f32; 3], path: &Path, rng: &mut Rng, play: &mut dyn FnMut(Voice)| {
@@ -443,7 +444,7 @@ pub fn compose(
                 into: head.ears(path.from, gains),
             });
         };
-    for path in std::iter::once(&direct).chain(&through) {
+    for path in &ways {
         hear(
             round.aged(path.distance),
             path.gains_when_aged(),
@@ -497,10 +498,10 @@ pub fn compose(
         gains: fed,
         since,
         there,
-    } = reverberant(shot, listener, &direct, site, between);
+    } = reverberant(shot, listener, direct, site, between);
     let off = sub(shot.muzzle, listener.position);
     let leaning = |way: Vec3| round.directivity.towards(dot(way, shot.aim));
-    let is_in = matches!(between, Between::Nothing);
+    let is_in = matches!(between, Between::Nothing | Between::Edges(_));
     // How strongly the place rings by then, against by a shot beside the
     // listener that sounded alike all round, where that would be `as_near`.
     let spread = |after: f32, as_near: f32| match site.spread.at(off, after, leaning) {
@@ -536,8 +537,7 @@ pub fn compose(
         ringing_out(shot, listener, between, theirs, &head, &mut play);
     }
     if shot.own || direct.distance < 25.0 {
-        let ways = std::iter::once(&direct).chain(&through);
-        working_action(shot, ways, fed, site, &head, &mut play);
+        working_action(shot, &ways, fed, site, &head, &mut play);
     }
     if !matches!(between, Between::Wall { .. }) {
         passing_bullet(shot, listener, site, &ours, &head, &mut play);
@@ -549,9 +549,9 @@ fn frames(distance: f32) -> f64 {
     f64::from(distance) / air::SOUND_SPEED * f64::from(OUTPUT_RATE)
 }
 
-/// The loudest way from the gun to the listener, and the other when a wall
-/// stands between them: one leads round it, one through.
-fn ways(shot: &Shot, listener: &Listener, between: &Between) -> (Path, Option<Path>) {
+/// The ways from the gun to the listener, the loudest first: when a wall stands
+/// between them they lead through it and round it.
+fn ways(shot: &Shot, listener: &Listener, between: &Between) -> Vec<Path> {
     let to = sub(listener.position, shot.muzzle);
     let distance = length(to).max(FEWEST_METRES);
     let towards = |way: Vec3| shot.round.directivity.towards(dot(unit(way), shot.aim));
@@ -567,33 +567,60 @@ fn ways(shot: &Shot, listener: &Listener, between: &Between) -> (Path, Option<Pa
     };
     let Between::Wall {
         around,
+        other,
         thickness,
         material,
         ..
     } = between
     else {
-        return (straight([1.0; 3]), None);
+        return vec![straight(past_the_edges(
+            shot.muzzle,
+            listener.position,
+            between,
+        ))];
     };
-    let through = straight(through(*material, *thickness));
-    let Some(bend) = *around else {
-        return (through, None);
+    let round = |bend: &Vec3| {
+        let bend = *bend;
+        let way = length(sub(bend, shot.muzzle)) + length(sub(listener.position, bend));
+        let way = way.max(distance);
+        let air = air::transmission(f64::from(way));
+        let edge = diffraction(shot.muzzle, bend, listener.position);
+        let lean = towards(sub(bend, shot.muzzle));
+        Path {
+            distance: way,
+            from: unit(sub(bend, listener.position)),
+            lean,
+            gains: std::array::from_fn(|b| lean * air[b] * edge[b]),
+        }
     };
-    let way = length(sub(bend, shot.muzzle)) + length(sub(listener.position, bend));
-    let way = way.max(distance);
-    let air = air::transmission(f64::from(way));
-    let edge = diffraction(shot.muzzle, bend, listener.position);
-    let lean = towards(sub(bend, shot.muzzle));
-    let round = Path {
-        distance: way,
-        from: unit(sub(bend, listener.position)),
-        lean,
-        gains: std::array::from_fn(|b| lean * air[b] * edge[b]),
+    let mut ways: Vec<Path> = (around.iter().chain(other))
+        .map(round)
+        .chain([straight(through(*material, *thickness))])
+        .collect();
+    ways.sort_by(|a, b| b.loudness().total_cmp(&a.loudness()));
+    ways
+}
+
+/// The part of the pressure that what stands beside the free way leaves: each
+/// edge takes some of what would come past it.
+fn past_the_edges(gun: Vec3, listener: Vec3, between: &Between) -> [f32; 3] {
+    /// What gets through the narrowest opening that is seen through.
+    const LEAST: f32 = 0.05;
+    let edges = match *between {
+        Between::Edges(edges) => edges,
+        Between::Opening { at, wide, .. } => {
+            let [x, y, _] = sub(listener, gun);
+            let aside = unit([-y, x, 0.0]);
+            [0.5, -0.5].map(|half| Some(along(at, aside, half * wide)))
+        }
+        Between::Nothing | Between::Wall { .. } => return [1.0; 3],
     };
-    if round.loudness() > through.loudness() {
-        (round, Some(through))
-    } else {
-        (through, Some(round))
+    let mut left = [1.0; 3];
+    for edge in edges.into_iter().flatten() {
+        let part = beside(gun, edge, listener);
+        (left.iter_mut().zip(part)).for_each(|(left, part)| *left -= 1.0 - part);
     }
+    left.map(|left| left.max(LEAST))
 }
 
 /// How high doors and windows are, m.
@@ -659,7 +686,7 @@ enum Side {
 impl WayIn {
     fn of(gun: Vec3, listener: Vec3, between: &Between) -> Self {
         match *between {
-            Between::Nothing => Self::Free,
+            Between::Nothing | Between::Edges(_) => Self::Free,
             Between::Wall { shared, .. } => Self::Shared(shared),
             Between::Opening { at, wide, .. } => Self::Through(Door {
                 at,
@@ -915,7 +942,7 @@ fn reverberant(
         shot.round.directivity.towards(dot(way, shot.aim)).powi(2)
     };
     let (at, wide, same, walls) = match *between {
-        Between::Nothing => {
+        Between::Nothing | Between::Edges(_) => {
             return Fed {
                 gains: [1.0; 3],
                 since: shot.at,
@@ -924,6 +951,7 @@ fn reverberant(
         }
         Between::Opening { at, wide, .. } => (at, wide, 0.0, [0.0; 3]),
         Between::Wall {
+            other: _,
             around,
             shared,
             thickness,
@@ -1122,13 +1150,14 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
         })
     };
     let (around, shared, thickness, material) = match *between {
-        Between::Nothing => return None,
+        Between::Nothing | Between::Edges(_) => return None,
         Between::Opening { at, wide, shared } => {
             let (inside, outside) = (length(sub(at, gun)), length(sub(listener, at)));
             let seen = taken_up(wide * HIGH, outside);
             return by(at, inside, outside, wide, 1.0 - shared, [seen; 3]);
         }
         Between::Wall {
+            other: _,
             around,
             shared,
             thickness,
@@ -1156,9 +1185,9 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
 
 /// The slide or bolt, heard by the same ways as the blast. It sounds alike all
 /// round.
-fn working_action<'a>(
+fn working_action(
     shot: &Shot,
-    ways: impl Iterator<Item = &'a Path>,
+    ways: &[Path],
     fed: [f32; 3],
     site: &Site,
     head: &Head,
@@ -1432,18 +1461,60 @@ mod tests {
         );
     }
 
+    /// A wall from the left with its end 1 m to the right of the gun, and the
+    /// listener on their way out from behind it.
+    #[test]
+    fn a_shot_does_not_jump_as_it_comes_into_sight() {
+        let round = round(Muzzle::Bare);
+        let shot = shot(&round, [0.0, 10.0, 0.0], [1.0, 0.0, 0.0], false);
+        let edge = [1.0, 5.0, 0.0];
+        let heard = |at: f32, between: &Between| {
+            let listener = Listener {
+                position: [at, 0.0, 0.0],
+                ..listener()
+            };
+            ways(&shot, &listener, between)[0]
+                .gains
+                .map(|g| 20.0 * g.log10())
+        };
+        let level = |at: f32| {
+            let between = if at < 2.0 {
+                Between::Wall {
+                    around: Some(edge),
+                    other: None,
+                    shared: 0.5,
+                    thickness: 0.2,
+                    material: Material::Brick,
+                }
+            } else {
+                Between::Edges([Some(edge), None])
+            };
+            heard(at, &between)
+        };
+        let steps: Vec<[f32; 3]> = (0..60).map(|i| level(0.55 + 0.05 * i as f32)).collect();
+        for (i, step) in steps.windows(2).enumerate() {
+            for b in 0..3 {
+                let change = step[1][b] - step[0][b];
+                assert!((-0.2..1.6).contains(&change), "{i}, {b}: {change} dB");
+            }
+        }
+        let whole = heard(3.5, &Between::Nothing);
+        assert!((steps[59][2] - whole[2]).abs() < 0.5, "{steps:?} {whole:?}");
+    }
+
     #[test]
     fn a_wall_in_the_way_takes_the_treble_first() {
         let round = round(Muzzle::FlashHider);
         let shot = shot(&round, [0.0, 40.0, 0.0], [1.0, 0.0, 0.0], false);
-        let clear = ways(&shot, &listener(), &Between::Nothing).0.gains;
+        let clear = ways(&shot, &listener(), &Between::Nothing)[0].gains;
         let wall = Between::Wall {
             around: Some([3.0, 20.0, 0.0]),
+            other: None,
             shared: 0.0,
             thickness: 0.2,
             material: Material::Concrete,
         };
-        let shaded = ways(&shot, &listener(), &wall).0.gains;
+        let shaded = ways(&shot, &listener(), &wall)[0].gains;
         assert!(shaded[0] < 0.5 * clear[0], "{shaded:?} {clear:?}");
         assert!(
             shaded[2] / clear[2] < 0.7 * shaded[0] / clear[0],
@@ -1457,14 +1528,16 @@ mod tests {
         let shot = shot(&round, [0.0, 4.0, 0.0], [1.0, 0.0, 0.0], false);
         let wall = Between::Wall {
             around: Some([6.0, 2.0, 0.0]),
+            other: None,
             shared: 0.0,
             thickness: 0.1,
             material: Material::Plaster,
         };
-        let (louder, other) = ways(&shot, &listener(), &wall);
-        let mut ways = [louder, other.unwrap()];
+        let mut ways = ways(&shot, &listener(), &wall);
         ways.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-        let [through, round] = ways;
+        let [through, round] = &ways[..] else {
+            panic!("{} ways", ways.len());
+        };
         assert!((through.distance - 4.0).abs() < 1e-3 && through.from[1] > 0.99);
         assert!((round.distance - 160f32.sqrt()).abs() < 1e-3 && round.from[0] > 0.9);
     }
@@ -1477,15 +1550,16 @@ mod tests {
             let shot = shot(&round, [0.0, 3.0, 0.0], [0.0, 1.0, 0.0], false);
             let wall = Between::Wall {
                 around: None,
+                other: None,
                 shared: 0.0,
                 thickness,
                 material: Material::Fabric,
             };
-            let (direct, other) = ways(&shot, &listener(), &wall);
+            let ways = ways(&shot, &listener(), &wall);
             let mut loud = 0.0f32;
             working_action(
                 &shot,
-                std::iter::once(&direct).chain(&other),
+                &ways,
                 [0.0; 3],
                 &field(),
                 &Head::new(&listener()),
@@ -1512,13 +1586,14 @@ mod tests {
         let site = hall();
         let fed = |shared| {
             let wall = Between::Wall {
+                other: None,
                 around: None,
                 shared,
                 thickness: 0.2,
                 material: Material::Concrete,
             };
-            let (direct, _) = ways(&shot, &listener(), &wall);
-            reverberant(&shot, &listener(), &direct, &site, &wall).gains[1]
+            let direct = &ways(&shot, &listener(), &wall)[0];
+            reverberant(&shot, &listener(), direct, &site, &wall).gains[1]
         };
         assert!(
             fed(1.0) > 0.95 && fed(0.0) < 0.05,
@@ -1539,6 +1614,7 @@ mod tests {
         };
         let heard = |shared, around| {
             let wall = Between::Wall {
+                other: None,
                 around: Some([0.0, 12.0, 0.0]),
                 shared,
                 thickness: 0.2,
@@ -1600,6 +1676,7 @@ mod tests {
             shared,
         });
         let behind = late(Between::Wall {
+            other: None,
             around: Some([0.7, 12.0, 0.0]),
             shared,
             thickness: 0.2,
@@ -1735,6 +1812,7 @@ mod tests {
         };
         let wall = Between::Wall {
             around: Some([0.0, 12.0, 0.0]),
+            other: None,
             shared: 0.24,
             thickness: 0.2,
             material: Material::Concrete,
@@ -1808,6 +1886,7 @@ mod tests {
                     shared,
                 },
                 Between::Wall {
+                    other: None,
                     around: Some(at),
                     shared,
                     thickness: 0.2,
@@ -1861,6 +1940,7 @@ mod tests {
             // A gate as wide for both.
             let wall = Between::Wall {
                 around: Some([0.0, 12.0, 0.0]),
+                other: None,
                 shared: 0.4 / deep,
                 thickness: 1.0,
                 material: Material::Concrete,

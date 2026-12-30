@@ -43,6 +43,7 @@ fn a_firefight() {
     let theirs = Site::new(boxed([0.0; 3], walls, Material::Plaster, Material::Wood));
     let hidden = Between::Wall {
         around: Some([4.0, 48.0, 0.0]),
+        other: None,
         shared: 0.05,
         thickness: 0.2,
         material: Material::Brick,

@@ -10,7 +10,7 @@ mod town;
 use std::process::ExitCode;
 
 use crackthump::acoustics::{
-    Between, DIRECTIONS, LEAKS_DB, Material, Surroundings, Vec3, along, boxed, diffraction,
+    Between, DIRECTIONS, LEAKS_DB, Material, Surroundings, Vec3, along, beside, boxed, diffraction,
     direction, length, sub, through,
 };
 use crackthump::air;
@@ -792,6 +792,25 @@ fn edges() -> Part {
             below(listener.0, listener.1),
         )
         .map(|g| g * screen.straight() as f32);
+        for hz in OCTAVES {
+            checks.push(Check {
+                what: format!("{name}, {hz} Hz"),
+                ours: loss_played(gains, hz),
+                reference: -screen.loss_db(hz),
+                within: Within::By(3.0),
+            });
+        }
+    }
+    for (name, over) in [
+        ("just in sight", 0.1),
+        ("in sight", 0.5),
+        ("well in sight", 1.5),
+    ] {
+        let screen = Screen {
+            gun: (6.0, -over),
+            listener: (4.0, -over),
+        };
+        let gains = beside([-6.0, 0.0, over as f32], [0.0; 3], [4.0, 0.0, over as f32]);
         for hz in OCTAVES {
             checks.push(Check {
                 what: format!("{name}, {hz} Hz"),
@@ -1663,6 +1682,7 @@ fn by_the_door(door: &Door, gun: Vec3, listener: Vec3) -> Between {
         }
     } else {
         Between::Wall {
+            other: None,
             around: Some(jamb((by - middle[0]).signum())),
             shared,
             thickness: 0.3,

@@ -181,6 +181,9 @@ impl Surroundings {
 #[derive(Clone, Copy, Debug)]
 pub enum Between {
     Nothing,
+    /// Nothing, but something stands close beside: the edges next to the line of
+    /// sight.
+    Edges([Option<Vec3>; 2]),
     /// Nothing, but the gun is in another place, seen through a door or gate.
     Opening {
         /// Its middle, at the height of the line of sight.
@@ -193,6 +196,8 @@ pub enum Between {
     Wall {
         /// The best way around: the point it bends at.
         around: Option<Vec3>,
+        /// The way round the other side.
+        other: Option<Vec3>,
         /// The share of the gun's directions that lead to something the
         /// listener sees, by a room in between if need be: what of its sound
         /// gets to the room they are in.
@@ -239,6 +244,15 @@ pub fn meet<const OURS: usize, const THEIRS: usize>(
     listener: &Outlook<OURS>,
     gun: &Outlook<THEIRS>,
 ) -> Option<Vec3> {
+    meet_where(listener, gun, |_| true)
+}
+
+/// [`meet`], of the crossings that are `there`.
+pub fn meet_where<const OURS: usize, const THEIRS: usize>(
+    listener: &Outlook<OURS>,
+    gun: &Outlook<THEIRS>,
+    there: impl Fn(&Vec3) -> bool,
+) -> Option<Vec3> {
     let to = sub(gun.from, listener.from);
     let mut best: Option<(f32, Vec3)> = None;
     for (g, gun_clear) in gun.clear.iter().enumerate() {
@@ -254,7 +268,9 @@ pub fn meet<const OURS: usize, const THEIRS: usize>(
             if best.is_none_or(|(long, _)| near + far < long) {
                 let mut point = along(listener.from, ours, near);
                 point[2] += to[2] * near / (near + far);
-                best = Some((near + far, point));
+                if there(&point) {
+                    best = Some((near + far, point));
+                }
             }
         }
     }
@@ -339,23 +355,46 @@ fn crossing(to: Vec3, ours: Vec3, theirs: Vec3) -> Option<(f32, f32)> {
     })
 }
 
+/// The part of the pressure an edge leaves of a sound that it cuts into by `v`,
+/// a Fresnel number, or is as far out of the way of when that is negative: the
+/// knife-edge formula of ITU-R P.526.
+fn past_an_edge(v: f32) -> f32 {
+    (1.0 / (2.213 * ((v - 0.1).hypot(1.0) + v - 0.1))).min(1.0)
+}
+
+/// [`past_an_edge`]'s number for a way that much longer than the free one, m.
+fn cut_by(longer: f32, hz: f64) -> f32 {
+    (4.0 * longer.max(0.0) * hz as f32 / air::SOUND_SPEED as f32).sqrt()
+}
+
 /// Pressure at the listener from a sound of 1 at a metre that bends round an
-/// edge: Macdonald's solution for a rigid half plane, its two Fresnel
-/// integrals by the knife-edge formula of ITU-R P.526. One is of the sound
-/// itself, the other of its mirror image in the screen, which is taken to
-/// stand halfway between the two ways.
+/// edge: Macdonald's solution for a rigid half plane, with a knife edge's for
+/// its two Fresnel integrals. One is of the sound itself, the other of its
+/// mirror image in the screen, which is taken to stand halfway between the two
+/// ways.
 pub fn diffraction(gun: Vec3, edge: Vec3, listener: Vec3) -> [f32; 3] {
+    let straight = length(sub(listener, gun));
+    by_an_edge(gun, edge, listener, false).map(|part| part / straight.max(1e-3))
+}
+
+/// The part of the pressure that an edge beside the straight way from the gun to
+/// the listener leaves of what comes along it.
+pub fn beside(gun: Vec3, edge: Vec3, listener: Vec3) -> [f32; 3] {
+    by_an_edge(gun, edge, listener, true).map(|part| part.min(1.0))
+}
+
+fn by_an_edge(gun: Vec3, edge: Vec3, listener: Vec3, in_sight: bool) -> [f32; 3] {
     let (before, after) = (length(sub(edge, gun)), length(sub(listener, edge)));
     let over = before + after;
     let straight = length(sub(listener, gun)).min(over);
     let mirrored = (before - after).abs();
     air::BANDS_HZ.map(|hz| {
-        let bent = |unhindered: f32| {
-            let v = (4.0 * (over - unhindered) * hz as f32 / air::SOUND_SPEED as f32).sqrt();
-            let shade = 2.213 * ((v - 0.1).hypot(1.0) + v - 0.1);
-            (2.0 / (over * (over + unhindered))).sqrt() / shade
+        let bent = |unhindered: f32, sign: f32| {
+            straight
+                * (2.0 / (over * (over + unhindered))).sqrt()
+                * past_an_edge(sign * cut_by(over - unhindered, hz))
         };
-        bent(straight) + bent(mirrored)
+        bent(straight, if in_sight { -1.0 } else { 1.0 }) + bent(mirrored, 1.0)
     })
 }
 
