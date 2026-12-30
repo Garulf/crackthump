@@ -524,6 +524,20 @@ impl Mixer {
         }
     }
 
+    /// Keeps all that is still to come `new` frames of the world longer, which are
+    /// `count` of the listener's: in a fade it would come too faint.
+    fn put_off(&mut self, new: usize, count: usize) {
+        for due in &mut self.due {
+            due.at += new as f64;
+            due.within += count as f64;
+        }
+        let mut coming = std::mem::take(&mut self.coming).into_vec();
+        for Coming(playing) in &mut coming {
+            playing.voice.at += new as f64;
+        }
+        self.coming = BinaryHeap::from(coming);
+    }
+
     /// Fires earlier what would be too late at the pace the world has now.
     fn hurry(&mut self) {
         /// Less than this is left for the next time, the listener's frames.
@@ -665,6 +679,9 @@ impl Mixer {
                 self.still = self.still.saturating_add(count);
             } else {
                 self.still = 0;
+                if self.pace.fades() {
+                    self.put_off(new, count);
+                }
                 self.hurry();
                 let fine = &mut fine[..FINER * new];
                 let has_fine = self.make(&mut world[..new], fine);
@@ -1771,6 +1788,42 @@ mod tests {
         assert!((3_600..4_100).contains(&in_time[0]), "{in_time:?}");
         let apart = [&late, &in_time].map(|heard| heard[1] - heard[0]);
         assert!(apart[0].abs_diff(apart[1]) < 8, "{apart:?}");
+    }
+
+    /// Whenever a pause comes, what was still to be heard is so after it, as loud as
+    /// without one and as far apart.
+    #[test]
+    fn a_pause_swallows_nothing() {
+        for (pace, due) in (0..2_000)
+            .step_by(90)
+            .flat_map(|due| [(1.0, due), (0.25, due)])
+        {
+            let mut mixer = Mixer::microphone();
+            mixer.set_pace(pace);
+            mixer.render(&mut vec![[0.0; 2]; 9_600]);
+            let at = (mixer.now() + due) as f64;
+            for after in [0.0, 2_000.0] {
+                mixer.play(plain(vec![1.0; 60], at + after, 1.0));
+            }
+            let mut out = vec![[0.0f32; 2]; 48_000];
+            for (i, block) in out.chunks_mut(480).enumerate() {
+                mixer.set_pace(if (1..20).contains(&i) { 0.0 } else { pace });
+                mixer.render(block);
+            }
+            let is_loud = |x: &[f32; 2]| x[0] > 0.9;
+            let first = out.iter().position(is_loud).unwrap();
+            let long = (2_000.0 / pace) as usize;
+            let next = first + long / 2 + out[first + long / 2..].iter().position(is_loud).unwrap();
+            let paused = if first < 480 && next > 480 {
+                19 * 480
+            } else {
+                0
+            };
+            assert!(
+                (next - first).abs_diff(long + paused) < 1_000,
+                "{pace}, {due}: {first}, {next}"
+            );
+        }
     }
 
     /// At a fifth of the pace 30 kHz in the air is a tone of 6 kHz, and

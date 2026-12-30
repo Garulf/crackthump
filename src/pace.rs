@@ -113,6 +113,11 @@ impl Pace {
         self.is_held && self.heard == 0
     }
 
+    /// Whether it falls silent for a pause or comes back from one.
+    pub fn fades(&self) -> bool {
+        self.is_held || self.heard < FADE
+    }
+
     /// As if nothing had been played yet.
     pub fn forget(&mut self) {
         self.kept.fill([0.0; 2]);
@@ -121,11 +126,15 @@ impl Pace {
     }
 
     /// How many of `left` frames come next, and how many of the world's have
-    /// to be made for them.
+    /// to be made for them. All of those are of a fade, or none.
     pub fn plan(&mut self, left: usize) -> (usize, usize) {
         let block = self.kept.len() - TAPS;
         let count = ((block - 2) as f32 / self.glide.now.max(self.glide.wanted)) as usize;
         let count = count.min(self.goes_on(left)).min(MOST);
+        let count = match FADE - self.heard {
+            back if back > 0 && !self.is_held => count.min(back),
+            _ => count,
+        };
         self.places.clear();
         let first = TAPS / 2 - 1;
         let mut at = first;
@@ -193,7 +202,7 @@ impl Pace {
                 add(1.0 - on, row);
                 add(on, row + 1);
             }
-            if self.is_held || self.heard < FADE {
+            if self.fades() {
                 self.heard = if self.is_held {
                     self.heard.saturating_sub(1)
                 } else {
