@@ -2,8 +2,8 @@
 //! listener's ears.
 
 use crate::acoustics::{
-    self, Between, DIRECTIONS, Hit, Surroundings, Vec3, Way, along, between_edges, dot, length,
-    sub, through, unit,
+    self, Between, DIRECTIONS, Hit, Material, REACH, Surroundings, Vec3, Way, along, between_edges,
+    cross, direction, dot, length, sub, through, unit,
 };
 use crate::action;
 use crate::air;
@@ -1076,52 +1076,121 @@ impl Echoes {
     }
 }
 
-/// The shot itself off the rough parts of a place, which is the listener's, or
-/// as the gun sees it.
-fn echoes(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn, from_gun: bool) -> Echoes {
-    let mut echoes = Echoes::new(length(sub(listener.position, shot.muzzle)));
-    for hit in site.around.even_hits() {
-        if let Some((distance, energy)) = scattered(shot, listener, hit, way_in, from_gun) {
-            let from = unit(sub(hit.point, listener.position));
-            echoes.add(from, distance, energy);
-        }
-    }
-    echoes
+/// Where a ray from the listener, or from the gun, meets something rough.
+struct Spot {
+    point: Vec3,
+    normal: Vec3,
+    material: Material,
+    /// How far the ray went, and how much of all round a square metre there is to
+    /// whoever sent it, 1/m^2.
+    distance: f32,
+    shows: f32,
 }
 
-/// The way over one patch of the surroundings and the energy it brings, as
-/// Lambert's law has it: each ray stands for an equal share of all
-/// directions, from the listener or from the gun.
-fn scattered(
-    shot: &Shot,
-    listener: &Listener,
-    hit: &Hit,
-    way_in: &WayIn,
-    from_gun: bool,
-) -> Option<(f32, [f32; 3])> {
+/// What the even rays met, for others to meet it too: each stands for what is
+/// round where it got to, as flat as there.
+struct Rough<'a> {
+    seen: [Option<(Vec3, Vec3, &'a Hit)>; DIRECTIONS],
+}
+
+impl<'a> Rough<'a> {
+    fn of(around: &'a Surroundings) -> Self {
+        let mut seen = [None; DIRECTIONS];
+        for (seen, (way, hit)) in seen.iter_mut().zip(around.even_hits()) {
+            *seen = Some((along(hit.point, way, -hit.distance), way, hit));
+        }
+        Self { seen }
+    }
+
+    fn spot(origin: Vec3, hit: &Hit, point: Vec3) -> Spot {
+        let to = sub(point, origin);
+        let distance = length(to);
+        Spot {
+            point,
+            normal: hit.normal,
+            material: hit.material,
+            distance,
+            shows: (-dot(unit(to), hit.normal)).max(0.0) / distance.powi(2).max(0.01),
+        }
+    }
+
+    /// Where the rays got to themselves.
+    fn spots(&self) -> impl Iterator<Item = Spot> {
+        (self.seen.iter().flatten()).map(|(origin, _, hit)| Self::spot(*origin, hit, hit.point))
+    }
+
+    /// Where one from somewhere else would: on what a ray stands for, or else on
+    /// what goes on past that, as the ground does under rays that just miss it.
+    fn met(&self, from: Vec3, way: Vec3) -> Option<Spot> {
+        /// Cosines of how far off a ray that may be.
+        const ROUND_IT: [f32; 2] = [0.95, 0.85];
+        let mut nearest = [(REACH, None); 2];
+        for (origin, towards, hit) in self.seen.iter().flatten() {
+            let falls = -dot(way, hit.normal);
+            let distance = -dot(sub(hit.point, from), hit.normal) / falls;
+            if falls <= 0.0 || distance <= 0.0 || distance >= nearest[0].0 {
+                continue;
+            }
+            let point = along(from, way, distance);
+            let to = sub(point, *origin);
+            let near = dot(to, *towards) / length(to);
+            for (nearest, round_it) in nearest.iter_mut().zip(ROUND_IT) {
+                if near > round_it && distance < nearest.0 {
+                    *nearest = (distance, Some((*origin, *hit, point)));
+                }
+            }
+        }
+        let [on_it, past_it] = nearest.map(|(_, met)| met);
+        let (origin, hit, point) = on_it.or(past_it)?;
+        Some(Self::spot(origin, hit, point))
+    }
+}
+
+/// The part of what comes to a spot that it sends on to whoever sent rays all
+/// round, by Lambert's law, when others get there `also` that thickly: each ray
+/// stands for the less, the more there are.
+fn sent_on(spot: &Spot, also: f32) -> f32 {
+    4.0 * spot.shows / (DIRECTIONS as f32 * spot.shows + also)
+}
+
+/// The shot itself off the rough parts of a place, which is the listener's, or
+/// as the gun sees it. What lies close to the other of the two gets a lot of the
+/// sound and may fall between the rays, so that one looks round as well.
+fn echoes(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn, from_gun: bool) -> Echoes {
+    /// How many rays the other sends.
+    const BACK: usize = 16;
+    let mut echoes = Echoes::new(length(sub(listener.position, shot.muzzle)));
     let other = if from_gun {
         listener.position
     } else {
         shot.muzzle
     };
-    let to = sub(hit.point, other);
-    let distance = length(to).max(1.0);
-    let facing = -dot(unit(to), hit.normal);
-    let let_in = way_in.by(hit.point);
-    if facing <= 0.0 || let_in == 0.0 {
-        return None;
+    let rough = Rough::of(&site.around);
+    let back = (0..BACK).filter_map(|i| rough.met(other, direction(i)));
+    for spot in rough.spots().chain(back) {
+        let to = sub(spot.point, other);
+        let distance = length(to);
+        let facing = -dot(unit(to), spot.normal);
+        let let_in = way_in.by(spot.point);
+        if facing <= 0.0 || let_in == 0.0 {
+            continue;
+        }
+        let also = BACK as f32 * facing / (distance * distance).max(0.01);
+        let distance = distance.max(1.0);
+        let surface = spot.material.surface();
+        let kept = surface.kept();
+        let set_out = unit(sub(spot.point, shot.muzzle));
+        let lean = shot.round.directivity.towards(dot(set_out, shot.aim));
+        let way = distance + spot.distance;
+        let air = air::transmission(f64::from(way));
+        let share = sent_on(&spot, also) * facing / (distance * distance) * let_in;
+        echoes.add(
+            unit(sub(spot.point, listener.position)),
+            way,
+            std::array::from_fn(|b| share * surface.scatter * kept[b] * (lean * air[b]).powi(2)),
+        );
     }
-    let surface = hit.material.surface();
-    let kept = surface.kept();
-    let set_out = unit(sub(hit.point, shot.muzzle));
-    let lean = shot.round.directivity.towards(dot(set_out, shot.aim));
-    let way = distance + hit.distance;
-    let air = air::transmission(f64::from(way));
-    let share = 4.0 / DIRECTIONS as f32 * facing / (distance * distance) * let_in;
-    Some((
-        way,
-        std::array::from_fn(|b| share * surface.scatter * kept[b] * (lean * air[b]).powi(2)),
-    ))
+    echoes
 }
 
 /// How a shot sets the listener's own place ringing.
@@ -1520,31 +1589,7 @@ fn scattered_shock(
     let Some(trail) = &shot.round.trail else {
         return;
     };
-    /// Nothing of it is before this, m.
-    const FIRST: f32 = 4.0;
-    let mut echoes = Echoes::new(FIRST);
-    for hit in site.around.even_hits() {
-        let let_in = way_in.by(hit.point);
-        let Some((crack, made)) = shock_at(shot, hit.point).filter(|_| let_in > 0.0) else {
-            continue;
-        };
-        let facing = -dot(unit(sub(hit.point, made)), hit.normal);
-        if facing <= 0.0 {
-            continue;
-        }
-        let surface = hit.material.surface();
-        let flown = crack.distance as f32 + hit.distance;
-        let air = air::transmission(f64::from(flown));
-        // As for the shot itself, but it does not thin out as from a point.
-        let share =
-            4.0 / DIRECTIONS as f32 * facing * let_in * crack.energy() as f32 / trail.energy;
-        let kept = surface.kept();
-        echoes.add(
-            unit(sub(hit.point, listener.position)),
-            (crack.made_after * air::SOUND_SPEED) as f32 + flown,
-            std::array::from_fn(|b| share * surface.scatter * kept[b] * air[b] * air[b]),
-        );
-    }
+    let echoes = off_the_bullet(shot, listener, site, way_in);
     for (i, (path, smear, begins)) in echoes.gathered().enumerate() {
         let echo = &trail.thrown.smeared[smear][i % ALIKE];
         play(Voice {
@@ -1553,6 +1598,130 @@ fn scattered_shock(
             into: head.ears(path.from, echo.gains(path.gains)),
         });
     }
+}
+
+/// What [`scattered_shock`] is made of.
+fn off_the_bullet(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn) -> Echoes {
+    /// Nothing of it is before this, m.
+    const FIRST: f32 = 4.0;
+    let mut echoes = Echoes::new(FIRST);
+    let Some(trail) = &shot.round.trail else {
+        return echoes;
+    };
+    let rough = Rough::of(&site.around);
+    let shocks = Shockwaves::of(shot, listener.position);
+    let back = shocks.rays().filter_map(|(from, way)| rough.met(from, way));
+    for spot in rough.spots().chain(back) {
+        let let_in = way_in.by(spot.point);
+        if let_in == 0.0 {
+            continue;
+        }
+        let Some((crack, made)) = shock_at(shot, spot.point) else {
+            continue;
+        };
+        let facing = -dot(unit(sub(spot.point, made)), spot.normal);
+        if facing <= 0.0 {
+            continue;
+        }
+        let surface = spot.material.surface();
+        let kept = surface.kept();
+        let flown = crack.distance as f32 + spot.distance;
+        let air = air::transmission(f64::from(flown));
+        // As for the shot itself, but it does not thin out as from a point.
+        let share = sent_on(
+            &spot,
+            facing * shocks.shows(crack.made_at as f32, crack.distance as f32),
+        ) * facing
+            * let_in
+            * crack.energy() as f32
+            / trail.energy;
+        echoes.add(
+            unit(sub(spot.point, listener.position)),
+            (crack.made_after * air::SOUND_SPEED) as f32 + flown,
+            std::array::from_fn(|b| share * surface.scatter * kept[b] * air[b] * air[b]),
+        );
+    }
+    echoes
+}
+
+/// The part of a bullet's way on which it is faster than sound, to look out from
+/// in the directions that its shock goes. More rays set out from where the
+/// listener is near.
+struct Shockwaves<'a> {
+    shot: &'a Shot<'a>,
+    /// Where that is, how near, and the angles its two ends are seen at from there.
+    nearest: f32,
+    off: f32,
+    ends: [f32; 2],
+}
+
+impl<'a> Shockwaves<'a> {
+    /// Rays set out from so many places, and so many from each.
+    const PLACES: usize = 8;
+    const ROUND: usize = 4;
+
+    fn of(shot: &'a Shot<'a>, ear: Vec3) -> Self {
+        /// Nearer than this it is as good as there, m.
+        const LEAST: f32 = 3.0;
+        let to = sub(ear, shot.muzzle);
+        let nearest = dot(to, shot.aim);
+        let off = length(along(to, shot.aim, -nearest)).max(LEAST);
+        let last = (shot.range).min(shockwave::falls_silent(shot.round.velocity) as f32);
+        Self {
+            shot,
+            nearest,
+            off,
+            ends: [0.0, last.max(0.0)].map(|end| ((end - nearest) / off).atan()),
+        }
+    }
+
+    /// Cosine of the angle to the bullet's way that its shock leaves it at.
+    fn leans(&self, at: f32) -> f32 {
+        (1.0 / shockwave::mach(self.shot.round.velocity, f64::from(at))).min(1.0) as f32
+    }
+
+    fn rays(&self) -> impl Iterator<Item = (Vec3, Vec3)> {
+        let aim = self.shot.aim;
+        let (aside, over) = across(aim);
+        (0..Self::PLACES * Self::ROUND).map(move |i| {
+            let [first, last] = self.ends;
+            let part = ((i / Self::ROUND) as f32 + 0.5) / Self::PLACES as f32;
+            let at = self.nearest + self.off * (first + part * (last - first)).tan();
+            let ahead = self.leans(at);
+            let aslant = (1.0 - ahead * ahead).sqrt();
+            // Each place looks between where the last one did.
+            let turn = std::f32::consts::TAU * i as f32 * (1.0 / Self::ROUND as f32 + 0.077);
+            let (sin, cos) = turn.sin_cos();
+            let way = along(
+                along(aim.map(|x| x * ahead), aside, aslant * cos),
+                over,
+                aslant * sin,
+            );
+            (along(self.shot.muzzle, aim, at), way)
+        })
+    }
+
+    /// How thickly these rays lie `away` metres from where they set out, `at` metres
+    /// down the way, against ones that go one to each of 4 pi.
+    fn shows(&self, at: f32, away: f32) -> f32 {
+        let [first, last] = self.ends;
+        let past = (at - self.nearest) / self.off;
+        let a_metre =
+            Self::PLACES as f32 / ((last - first).max(1e-6) * self.off * (1.0 + past * past));
+        let aslant_squared = 1.0 - self.leans(at).powi(2);
+        2.0 * Self::ROUND as f32 * a_metre / (away * aslant_squared).max(0.01)
+    }
+}
+
+/// Two directions across `way`, and across each other.
+fn across(way: Vec3) -> (Vec3, Vec3) {
+    let other = if way[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let aside = unit(cross(way, other));
+    (aside, cross(aside, way))
 }
 
 /// The bullet's shock as it sweeps past, and off the mirrors around the
@@ -1636,7 +1805,7 @@ impl Head {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acoustics::{Material, boxed, direction};
+    use crate::acoustics::boxed;
     use crate::arsenal::gun;
     use crate::interior::calibrate;
     use crate::mixer::{Crossover, Mixer};
@@ -2662,6 +2831,44 @@ mod tests {
             "{left:?} {right:?}"
         );
         assert!(right.1[2] > 3.0 * left.1[2]);
+    }
+
+    /// A quay sounds alike whichever way it lies: no ray that happens to meet the
+    /// water under the gun may stand for all of it.
+    #[test]
+    fn rough_ground_echoes_alike_all_round() {
+        const EAR: f32 = 1.5;
+        let floor = [None, None, None, None, None, Some(EAR)];
+        let water = boxed([0.0; 3], floor, Material::Water, Material::Water);
+        let site = Site::new(water);
+        let round = round(Muzzle::Bare);
+        let energy = |of: Echoes| of.gathered().map(|(p, ..)| p.gains[0].powi(2)).sum::<f32>();
+        let level = |x: f32| 10.0 * x.log10();
+        let (mut blasts, mut bullets) = (vec![], vec![]);
+        for turn in (0..120).map(|i| i as f32 * 3f32.to_radians()) {
+            let way = [turn.cos(), turn.sin(), 0.0];
+            let shot = shot(&round, way.map(|x| 50.0 * x), way, false);
+            let ear = listener();
+            blasts.push(level(energy(echoes(
+                &shot,
+                &ear,
+                &site,
+                &WayIn::Free,
+                false,
+            ))));
+            bullets.push(level(energy(off_the_bullet(
+                &shot,
+                &ear,
+                &site,
+                &WayIn::Free,
+            ))));
+        }
+        for (name, heard) in [("blast", blasts), ("bullet", bullets)] {
+            let mean = heard.iter().sum::<f32>() / heard.len() as f32;
+            let off = heard.iter().map(|x| (x - mean).abs()).fold(0.0, f32::max);
+            println!("{name}: {mean:.1} dB, off by {off:.1} at most");
+            assert!(off < 4.0, "{name}: {heard:.1?}");
+        }
     }
 
     #[test]

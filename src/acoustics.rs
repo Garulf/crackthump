@@ -19,6 +19,14 @@ pub fn along(a: Vec3, direction: Vec3, by: f32) -> Vec3 {
     ]
 }
 
+pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
 pub fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -160,9 +168,10 @@ impl Surroundings {
         nearest.map_or(REACH, |hit| hit.distance)
     }
 
-    /// Those that stand for equal shares of all directions.
-    pub fn even_hits(&self) -> impl Iterator<Item = &Hit> {
-        self.hits[..DIRECTIONS].iter().flatten()
+    /// Those that stand for equal shares of all directions, each with its own.
+    pub fn even_hits(&self) -> impl Iterator<Item = (Vec3, &Hit)> {
+        let hits = self.hits[..DIRECTIONS].iter().enumerate();
+        hits.filter_map(|(i, hit)| hit.as_ref().map(|hit| (direction(i), hit)))
     }
 
     /// Where the rays set out from, on average if the listener moved.

@@ -44,7 +44,7 @@ pub fn crack(
     const NEAREST: f64 = 0.3;
     let last = range.min(along).min(falls_silent(velocity));
     let made_at = first_heard(velocity, along, aside, last)?;
-    let mach = velocity * (-SPEED_LOST_PER_M * made_at).exp() / air::SOUND_SPEED;
+    let mach = mach(velocity, made_at);
     let (peak, duration) = shock(cartridge, mach, aside.max(NEAREST));
     Some(Crack {
         made_at,
@@ -94,6 +94,11 @@ fn first_heard(velocity: f64, along: f64, aside: f64, last: f64) -> Option<f64> 
         at = next;
     }
     Some(at)
+}
+
+/// How many times as fast as sound it is `at` metres from the muzzle.
+pub fn mach(velocity: f64, at: f64) -> f64 {
+    velocity * (-SPEED_LOST_PER_M * at).exp() / air::SOUND_SPEED
 }
 
 /// How far a bullet flies before it is too slow for a shock, m.
