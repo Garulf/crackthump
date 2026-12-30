@@ -509,7 +509,7 @@ impl Mixer {
         const LATEST: f64 = 60.0 * OUTPUT_RATE as f64;
         let coming = Coming(voice.into());
         let wait = coming.0.voice.at - self.now as f64;
-        if !(f64::NEG_INFINITY..LATEST).contains(&wait) {
+        if !wait.is_finite() || wait >= LATEST {
             self.discard(Spent::Wave(coming.0.voice.wave));
             return;
         }
@@ -1367,7 +1367,7 @@ mod tests {
     #[test]
     fn a_voice_from_no_place_on_earth_is_not_waited_for() {
         let mut mixer = Mixer::new();
-        for at in [f64::NAN, f64::INFINITY, 1e20, 1e7] {
+        for at in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e20, 1e7] {
             mixer.play(Voice {
                 wave: click(),
                 at,
@@ -1375,7 +1375,7 @@ mod tests {
             });
             assert!(mixer.is_silent(), "{at}");
         }
-        assert_eq!(mixer.spent.len(), 4);
+        assert_eq!(mixer.spent.len(), 5);
     }
 
     /// How much of a tone in the world is heard at `pace`, dB.

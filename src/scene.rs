@@ -464,7 +464,10 @@ pub struct Site {
 }
 
 impl Site {
-    pub fn new(around: Surroundings) -> Self {
+    pub fn new(mut around: Surroundings) -> Self {
+        for hit in &mut around.hits {
+            hit.take_if(|h| !(are_finite([h.point, h.normal]) && h.distance.is_finite()));
+        }
         let view = View::of(&around);
         let (room, map) = Room::and_map(&around, &view);
         Self {
@@ -580,6 +583,9 @@ pub fn compose(
     rng: &mut Rng,
     mut play: impl FnMut(Voice),
 ) {
+    if !are_finite([shot.muzzle, shot.aim, listener.position]) {
+        return;
+    }
     let round = shot.round;
     let ways = ways(shot, listener, between);
     let direct = &ways[0];
@@ -753,6 +759,10 @@ pub fn compose(
         passing_bullet(shot, listener, site, &ours, &head, &mut play);
         scattered_shock(shot, listener, site, &ours, &head, &mut play);
     }
+}
+
+fn are_finite<const N: usize>(all: [Vec3; N]) -> bool {
+    all.as_flattened().iter().all(|x| x.is_finite())
 }
 
 fn frames(distance: f32) -> f64 {
@@ -2655,6 +2665,34 @@ mod tests {
                 assert!(gains.iter().all(|g| g.is_finite()), "{far} m: {gains:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_broken_world_makes_no_broken_sound() {
+        let round = round(Muzzle::FlashHider);
+        let broken = [f32::NAN, 0.0, 1.0];
+        let aim = shot(&round, [0.0, 5.0, 0.0], broken, false);
+        assert!(voices(&aim, &field(), &Between::Nothing).is_empty());
+        let mut around = boxed(
+            [0.0; 3],
+            [4.0, 4.0, 9.0, 9.0, 3.0, 1.65].map(Some),
+            Material::Concrete,
+            Material::Asphalt,
+        );
+        for hit in around.hits.iter_mut().step_by(3).flatten() {
+            hit.normal = broken;
+        }
+        let hall = Site::new(around);
+        assert!(hall.room.ringing.iter().all(|e| e.is_finite() && *e > 0.0));
+        let mut mixer = Mixer::new();
+        mixer.enter(Place::new(&hall.room));
+        let shot = shot(&round, [0.0, 5.0, 0.0], [0.0, 1.0, 0.0], false);
+        for voice in voices(&shot, &hall, &Between::Nothing) {
+            mixer.play(voice);
+        }
+        let mut out = vec![[0.0f32; 2]; 24_000];
+        mixer.render(&mut out);
+        assert!(out.iter().flatten().all(|x| x.is_finite()));
     }
 
     /// However far off the gun is: what the lines need to get going is not taken
