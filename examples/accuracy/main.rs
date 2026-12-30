@@ -20,7 +20,7 @@ use crackthump::gas::RATE;
 use crackthump::interior::{NOMINAL, burn, calibrate};
 use crackthump::mixer::{Bands, Crossover, Destination, Mixer, OUTPUT_RATE, Place, Voice};
 use crackthump::rng::Rng;
-use crackthump::scene::{Head, Listener, Round, Shot, Site, aged_for, compose};
+use crackthump::scene::{Beyond, Head, Listener, Round, Shot, Site, aged_for, compose};
 use crackthump::shockwave;
 use exact::{BIN, Door, Hall, Screen};
 use measured::OCTAVES;
@@ -1107,7 +1107,7 @@ fn heard_outside(
             );
             voices.truncate(first);
             let mut mixer = Mixer::microphone();
-            mixer.enter_beyond(Place::new(&site.room));
+            mixer.enter_beyond(0, Place::new(&site.room));
             voices.into_iter().for_each(|v| mixer.play(v));
             let mut out = vec![[0.0f32; 2]; 48_000];
             mixer.render(&mut out);
@@ -1117,10 +1117,15 @@ fn heard_outside(
         let lean = f64::from(Directivity::new(Muzzle::Bare).towards(-1.0) / YARDSTICK).powi(2);
         let whole: [f64; 3] =
             std::array::from_fn(|b| near.iter().map(|e| e[b]).sum::<f64>() / lean);
-        for (mean, e) in mean
-            .iter_mut()
-            .zip(bands(muzzle, &between, Some(&site), usize::MAX))
-        {
+        for (mean, e) in mean.iter_mut().zip(bands(
+            muzzle,
+            &between,
+            Some(Beyond {
+                site: &site,
+                number: 0,
+            }),
+            usize::MAX,
+        )) {
             for b in 0..3 {
                 mean[b] += e[b] / whole[b] / rounds.len() as f64;
             }

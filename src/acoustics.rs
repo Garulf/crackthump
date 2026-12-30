@@ -165,7 +165,7 @@ pub enum Between {
     Wall {
         /// The best way around: the point it bends at.
         around: Option<Vec3>,
-        /// The share of the gun's directions that lead into what the
+        /// The share of the gun's directions that lead to something the
         /// listener sees, by a room in between if need be: what of its sound
         /// gets to the room they are in.
         shared: f32,
@@ -188,45 +188,81 @@ pub fn level_ray(index: usize) -> usize {
     DIRECTIONS + (index * 7) % LEVEL
 }
 
-/// How far one sees all round, m, in the directions of [`level`].
+/// How far one sees all round, m, in this many level directions.
 #[derive(Clone, Copy, Debug)]
-pub struct Outlook {
+pub struct Outlook<const WAYS: usize> {
     pub from: Vec3,
+    /// By which part of the angle between two the first is off +x.
     pub turned: f32,
-    pub clear: [f32; LEVEL],
+    pub clear: [f32; WAYS],
 }
 
-/// Where the views of a listener and a gun that don't see each other cross:
-/// the crossing on the shortest way, and the share of the gun's directions
-/// that have any.
-pub fn meet(listener: &Outlook, gun: &Outlook) -> (Option<Vec3>, f32) {
+impl<const WAYS: usize> Outlook<WAYS> {
+    /// The direction of `clear[index]`, or one between two.
+    pub fn way(&self, index: f32) -> Vec3 {
+        let turn = (index + self.turned) / WAYS as f32 * std::f32::consts::TAU;
+        [turn.cos(), turn.sin(), 0.0]
+    }
+}
+
+/// Where the views of a listener and a gun that don't see each other cross on
+/// the shortest way.
+pub fn meet<const OURS: usize, const THEIRS: usize>(
+    listener: &Outlook<OURS>,
+    gun: &Outlook<THEIRS>,
+) -> Option<Vec3> {
     let to = sub(gun.from, listener.from);
     let mut best: Option<(f32, Vec3)> = None;
-    let mut shared = 0;
     for (g, gun_clear) in gun.clear.iter().enumerate() {
-        let theirs = level(g, gun.turned);
-        let mut crossed = false;
+        let theirs = gun.way(g as f32);
         for (l, clear) in listener.clear.iter().enumerate() {
-            let ours = level(l, listener.turned);
+            let ours = listener.way(l as f32);
             let Some((near, far)) = crossing(to, ours, theirs) else {
                 continue;
             };
             if near <= 0.0 || far <= 0.0 || near >= *clear || far >= *gun_clear {
                 continue;
             }
-            crossed = true;
             if best.is_none_or(|(long, _)| near + far < long) {
                 let mut point = along(listener.from, ours, near);
                 point[2] += to[2] * near / (near + far);
                 best = Some((near + far, point));
             }
         }
-        shared += usize::from(crossed);
     }
-    (best.map(|(_, point)| point), shared as f32 / LEVEL as f32)
+    best.map(|(_, point)| point)
 }
 
-/// For a gun whose view the listener's does not cross: a place the listener
+/// The share of all level directions that lead somewhere, by [`Outlook`]
+/// directions of which some do. `leads` tells it for one between two, while it
+/// can, and so finds how far an opening reaches.
+pub fn share<const WAYS: usize, E>(
+    reached: [bool; WAYS],
+    mut leads: impl FnMut(f32) -> Result<Option<bool>, E>,
+) -> Result<f32, E> {
+    const HALVINGS: usize = 3;
+    let mut sum = 0.0;
+    for (i, here) in reached.into_iter().enumerate() {
+        if here == reached[(i + 1) % WAYS] {
+            sum += if here { 1.0 } else { 0.0 };
+            continue;
+        }
+        let (mut same, mut other) = (0.0, 1.0);
+        for _ in 0..HALVINGS {
+            let half = 0.5 * (same + other);
+            match leads(i as f32 + half)? {
+                Some(leads) if leads == here => same = half,
+                Some(_) => other = half,
+                None => break,
+            }
+        }
+        let edge = 0.5 * (same + other);
+        sum += if here { edge } else { 1.0 - edge };
+    }
+    Ok(sum / WAYS as f32)
+}
+
+/// For a gun that shines on nothing the listener sees: a place the listener
 /// sees, and where the level directions from there enter the gun's view. Sound
 /// of the gun gets there by those of them that nothing stands in.
 pub struct Passage {
@@ -243,11 +279,15 @@ impl Passage {
     pub const PLACES: usize = LEVEL;
     const TRIED: usize = 3;
 
-    pub fn new(index: usize, listener: &Outlook, gun: &Outlook) -> Self {
+    pub fn new<const THEIRS: usize>(
+        index: usize,
+        listener: &Outlook<LEVEL>,
+        gun: &Outlook<THEIRS>,
+    ) -> Self {
         const GOLDEN: f32 = 0.618_034;
         let way = (index * 7) % LEVEL;
         let half = 0.5 * listener.clear[way].max(0.0);
-        let from = along(listener.from, level(way, listener.turned), half);
+        let from = along(listener.from, listener.way(way as f32), half);
         let turned = (way as f32 * GOLDEN).fract();
         let all: Vec<Vec3> = (0..LEVEL)
             .filter_map(|i| gun.entered(from, level(i, turned)))
@@ -269,13 +309,13 @@ impl Passage {
     }
 }
 
-impl Outlook {
+impl<const WAYS: usize> Outlook<WAYS> {
     /// Where the level way `ahead` from a point outside first enters this view.
     fn entered(&self, from: Vec3, ahead: Vec3) -> Option<Vec3> {
         let to = sub(self.from, from);
         (self.clear.iter().enumerate())
             .filter_map(|(i, clear)| {
-                let (near, far) = crossing(to, ahead, level(i, self.turned))?;
+                let (near, far) = crossing(to, ahead, self.way(i as f32))?;
                 (near > 0.0 && far > 0.0 && far < *clear).then_some((near, far))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -426,7 +466,7 @@ mod tests {
     }
 
     /// Two rooms, a wall along x = 0 between them that ends at y = 1.
-    fn past_the_wall(from: Vec3, turned: f32) -> Outlook {
+    fn past_the_wall(from: Vec3, turned: f32) -> Outlook<LEVEL> {
         let clear = std::array::from_fn(|i| {
             let way = level(i, turned);
             let wall = -from[0] / way[0];
@@ -447,12 +487,10 @@ mod tests {
     fn the_way_round_a_wall_goes_by_its_end() {
         let listener = past_the_wall([-3.0, 0.0, 1.0], 0.0);
         let near = past_the_wall([3.0, 0.0, 2.0], 0.5);
-        let (bend, shared) = meet(&listener, &near);
-        let bend = bend.expect("no way found");
+        let bend = meet(&listener, &near).expect("no way found");
         let long = length(sub(bend, listener.from)) + length(sub(near.from, bend));
         assert!(long < 1.25 * 6.4, "{bend:?} makes it {long} m");
         assert!((1.0..2.0).contains(&bend[2]), "{bend:?}");
-        assert!((0.1..0.9).contains(&shared), "{shared}");
     }
 
     #[test]
@@ -469,8 +507,60 @@ mod tests {
             turned: 0.0,
             clear: [2.0; LEVEL],
         };
-        let (bend, shared) = meet(&closed([0.0; 3]), &closed([5.0, 1.0, 0.0]));
-        assert!(bend.is_none() && shared == 0.0);
+        assert!(meet(&closed([0.0; 3]), &closed([5.0, 1.0, 0.0])).is_none());
+    }
+
+    /// Two rooms, 10 m each way, and a door a metre wide between them.
+    fn next_door(from: Vec3, way: Vec3) -> f32 {
+        const DOOR: f32 = 0.5;
+        let to = |at: f32, axis: usize| {
+            let far = (at - from[axis]) / way[axis];
+            if far > 1e-4 { far } else { f32::MAX }
+        };
+        let shut = to(0.0, 0);
+        let shut = if (from[1] + shut * way[1]).abs() < DOOR {
+            f32::MAX
+        } else {
+            shut
+        };
+        [to(-10.0, 0), to(10.0, 0), to(-5.0, 1), to(5.0, 1), shut]
+            .into_iter()
+            .fold(f32::MAX, f32::min)
+    }
+
+    /// Of the gun's directions, those that go through the door count, and those
+    /// to the strip of its own wall that the listener sees. However it stands,
+    /// the door is found, and a step of 2 cm changes little.
+    #[test]
+    fn a_door_is_as_wide_from_wherever_it_is_seen() {
+        const WAYS: usize = 32;
+        let listener = [5.0, 3.0, 0.0];
+        let leads = |gun: Vec3, way: Vec3| {
+            let end = along(gun, way, next_door(gun, way) - 0.15);
+            let to = sub(end, listener);
+            next_door(listener, unit(to)) > length(to)
+        };
+        let shared = |gun: Vec3, turned: f32| {
+            let outlook = Outlook {
+                from: gun,
+                turned,
+                clear: [0.0; WAYS],
+            };
+            let reached = std::array::from_fn(|i| leads(gun, outlook.way(i as f32)));
+            let look = |i: f32| Ok::<_, ()>(Some(leads(gun, outlook.way(i))));
+            share::<WAYS, ()>(reached, look).unwrap()
+        };
+        let db = |a: f32, b: f32| 10.0 * (a / b).log10();
+        for i in 0..400 {
+            let gun = [-5.0, i as f32 * 0.02 - 4.0, 0.0];
+            let fine: usize = (0..4096)
+                .map(|i| usize::from(leads(gun, level(0, i as f32 / 256.0))))
+                .sum();
+            let exact = fine as f32 / 4096.0;
+            let (here, there) = (shared(gun, 0.3), shared([-5.0, gun[1] + 0.02, 0.0], 0.3));
+            assert!(db(here, exact).abs() < 2.0, "{gun:?}: {here} for {exact}");
+            assert!(db(here, there).abs() < 2.0, "{gun:?}: {here}, then {there}");
+        }
     }
 
     /// Three rooms in a row, 6 m wide each: the listener's, one between and the
@@ -494,13 +584,13 @@ mod tests {
                 .filter(|(far, v)| v.abs() > 1e-6 && *far > 0.0)
                 .fold(f32::MAX, |least, (far, _)| least.min(far))
         };
-        let view = |from: Vec3, turned: f32| Outlook {
+        let view = |from: Vec3, turned: f32| Outlook::<LEVEL> {
             from,
             turned,
             clear: std::array::from_fn(|i| stopped(from, level(i, turned)) - 0.1),
         };
-        let heard = |listener: &Outlook, gun: &Outlook| -> f32 {
-            assert_eq!(meet(listener, gun).1, 0.0);
+        let heard = |listener: &Outlook<LEVEL>, gun: &Outlook<LEVEL>| -> f32 {
+            assert!(meet(listener, gun).is_none());
             let shares = (0..Passage::PLACES).map(|i| {
                 let passage = Passage::new(i, listener, gun);
                 let free = passage.into.iter().filter(|into| {

@@ -66,6 +66,13 @@ impl Ears {
         }
     }
 
+    /// As if nothing had been heard yet.
+    pub fn forget(&mut self) {
+        let volume = self.volume;
+        *self = Self::new();
+        self.set_volume(volume);
+    }
+
     /// Louder than 1 brings up what is quiet, never the peaks.
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume;

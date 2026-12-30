@@ -110,7 +110,15 @@ pub struct Shot<'a> {
     /// The frame it was fired at.
     pub at: f64,
     /// What surrounds the gun, if the listener does not see it.
-    pub around: Option<&'a Site>,
+    pub around: Option<Beyond<'a>>,
+}
+
+/// The place of a gun that is somewhere else than the listener.
+#[derive(Clone, Copy)]
+pub struct Beyond<'a> {
+    pub site: &'a Site,
+    /// What the mixer knows a [`Place`] that rings like it by.
+    pub number: u32,
 }
 
 /// Where the listener's head is and which way it faces.
@@ -185,6 +193,9 @@ struct Path {
     /// The way's length, m, and the direction it comes in from.
     distance: f32,
     from: Vec3,
+    /// How much louder than on average the blast is that way, which is in the
+    /// gains.
+    lean: f32,
     gains: [f32; 3],
 }
 
@@ -194,6 +205,10 @@ impl Path {
         let whole = air::transmission(f64::from(self.distance));
         let (_, rest) = aged_for(f64::from(self.distance));
         std::array::from_fn(|b| self.gains[b] * rest[b] / whole[b])
+    }
+
+    fn loudness(&self) -> f32 {
+        self.gains.iter().sum()
     }
 }
 
@@ -213,7 +228,7 @@ pub fn compose(
     mut play: impl FnMut(Voice),
 ) {
     let round = shot.round;
-    let direct = direct_path(shot, listener, between);
+    let (direct, through) = ways(shot, listener, between);
     let head = Head::new(listener);
     let hear = |wave: Arc<[f32]>,
                 gains: [f32; 3],
@@ -227,13 +242,15 @@ pub fn compose(
             into: head.ears(path.from, gains),
         });
     };
-    hear(
-        round.aged(direct.distance),
-        direct.gains_when_aged(),
-        &direct,
-        rng,
-        &mut play,
-    );
+    for path in std::iter::once(&direct).chain(&through) {
+        hear(
+            round.aged(path.distance),
+            path.gains_when_aged(),
+            path,
+            rng,
+            &mut play,
+        );
+    }
 
     let hidden = match between {
         Between::Nothing => None,
@@ -282,11 +299,12 @@ pub fn compose(
         into: Destination::Place(fed),
     });
 
-    if let (Between::Wall { .. }, Some(theirs)) = (between, shot.around) {
+    if let Some(theirs) = shot.around {
         ringing_out(shot, listener, between, theirs, &head, &mut play);
     }
     if shot.own || direct.distance < 25.0 {
-        working_action(shot, &direct, site, &head, &mut play);
+        let ways = std::iter::once(&direct).chain(&through);
+        working_action(shot, ways, fed, site, &head, &mut play);
     }
     if hidden.is_none() {
         passing_bullet(shot, listener, &head, &mut play);
@@ -297,54 +315,50 @@ fn frames(distance: f32) -> f64 {
     f64::from(distance) / air::SOUND_SPEED * f64::from(OUTPUT_RATE)
 }
 
-fn direct_path(shot: &Shot, listener: &Listener, between: &Between) -> Path {
+/// The loudest way from the gun to the listener, and the other when a wall
+/// stands between them: one leads round it, one through.
+fn ways(shot: &Shot, listener: &Listener, between: &Between) -> (Path, Option<Path>) {
     let to = sub(listener.position, shot.muzzle);
     let distance = length(to).max(FEWEST_METRES);
     let towards = |way: Vec3| shot.round.directivity.towards(dot(unit(way), shot.aim));
-    match between {
-        Between::Nothing => {
-            let air = air::transmission(f64::from(distance));
-            let lean = towards(to);
-            Path {
-                distance,
-                from: unit(sub(shot.muzzle, listener.position)),
-                gains: air.map(|air| lean * air / distance),
-            }
+    let straight = |left: [f32; 3]| {
+        let air = air::transmission(f64::from(distance));
+        let lean = towards(to);
+        Path {
+            distance,
+            from: unit(sub(shot.muzzle, listener.position)),
+            lean,
+            gains: std::array::from_fn(|b| lean * air[b] * left[b] / distance),
         }
-        Between::Wall {
-            around,
-            thickness,
-            material,
-            ..
-        } => {
-            let straight = through(*material, *thickness);
-            let bend = around.unwrap_or(shot.muzzle);
-            let way = if around.is_some() {
-                length(sub(bend, shot.muzzle)) + length(sub(listener.position, bend))
-            } else {
-                distance
-            };
-            let way = way.max(distance);
-            let edge = around.map_or([0.0; 3], |bend| {
-                diffraction(shot.muzzle, bend, listener.position)
-            });
-            let lean = towards(sub(
-                if around.is_some() {
-                    bend
-                } else {
-                    listener.position
-                },
-                shot.muzzle,
-            ));
-            let air = air::transmission(f64::from(way));
-            Path {
-                distance: way,
-                from: unit(sub(bend, listener.position)),
-                gains: std::array::from_fn(|b| {
-                    lean * air[b] * edge[b].hypot(straight[b] / distance)
-                }),
-            }
-        }
+    };
+    let Between::Wall {
+        around,
+        thickness,
+        material,
+        ..
+    } = between
+    else {
+        return (straight([1.0; 3]), None);
+    };
+    let through = straight(through(*material, *thickness));
+    let Some(bend) = *around else {
+        return (through, None);
+    };
+    let way = length(sub(bend, shot.muzzle)) + length(sub(listener.position, bend));
+    let way = way.max(distance);
+    let air = air::transmission(f64::from(way));
+    let edge = diffraction(shot.muzzle, bend, listener.position);
+    let lean = towards(sub(bend, shot.muzzle));
+    let round = Path {
+        distance: way,
+        from: unit(sub(bend, listener.position)),
+        lean,
+        gains: std::array::from_fn(|b| lean * air[b] * edge[b]),
+    };
+    if round.loudness() > through.loudness() {
+        (round, Some(through))
+    } else {
+        (through, Some(round))
     }
 }
 
@@ -379,6 +393,7 @@ fn mirrored(shot: &Shot, listener: &Listener, site: &Site, hidden: Option<f32>) 
             Some(Path {
                 distance,
                 from: unit(way),
+                lean,
                 gains: std::array::from_fn(|b| {
                     screened * lean * air[b] * mirror.reflected[b] / distance
                 }),
@@ -428,6 +443,7 @@ fn echoes(shot: &Shot, listener: &Listener, site: &Site, hidden: Option<f32>) ->
             let path = Path {
                 distance,
                 from: unit(g.from),
+                lean: 1.0,
                 gains: g.energy.map(f32::sqrt),
             };
             (path, 0.3 * distance / air::SOUND_SPEED as f32)
@@ -492,17 +508,18 @@ fn ringing_out(
     shot: &Shot,
     listener: &Listener,
     between: &Between,
-    theirs: &Site,
+    theirs: Beyond,
     head: &Head,
     play: &mut dyn FnMut(Voice),
 ) {
-    let Some((from, distance, gains)) = let_out(shot.muzzle, listener.position, between, theirs)
+    let Beyond { site, number } = theirs;
+    let Some((from, distance, gains)) = let_out(shot.muzzle, listener.position, between, site)
     else {
         return;
     };
     let since = shot.at + frames((distance - TRACED_FROM).max(0.0));
     let smeared = shot.round.smeared(room::BIN);
-    for (i, bin) in theirs.room.early.iter().enumerate() {
+    for (i, bin) in site.room.early.iter().enumerate() {
         let gains: [f32; 3] = std::array::from_fn(|b| gains[b] * bin[b].sqrt());
         if gains[0].max(gains[1]).max(gains[2]) > 1e-6 {
             play(Voice {
@@ -516,9 +533,13 @@ fn ringing_out(
         return;
     };
     play(Voice {
-        wave: (shot.round).smeared(2.0 * theirs.room.mean_path / air::SOUND_SPEED as f32),
-        at: since + f64::from((room::RINGS_AFTER - theirs.head_start) * OUTPUT_RATE as f32),
-        into: Destination::Beyond(gains, ears.map(|(_, shaded)| shaded)),
+        wave: (shot.round).smeared(2.0 * site.room.mean_path / air::SOUND_SPEED as f32),
+        at: since + f64::from((room::RINGS_AFTER - site.head_start) * OUTPUT_RATE as f32),
+        into: Destination::Beyond {
+            place: number,
+            gains,
+            ears: ears.map(|(_, shaded)| shaded),
+        },
     });
 }
 
@@ -575,9 +596,12 @@ fn let_out(
     Some((from, distance, gains))
 }
 
-fn working_action(
+/// The slide or bolt, heard by the same ways as the blast. It sounds alike all
+/// round.
+fn working_action<'a>(
     shot: &Shot,
-    direct: &Path,
+    ways: impl Iterator<Item = &'a Path>,
+    fed: [f32; 3],
     site: &Site,
     head: &Head,
     play: &mut dyn FnMut(Voice),
@@ -587,28 +611,22 @@ fn working_action(
     let Some(wave) = &shot.round.action else {
         return;
     };
-    let distance = (direct.distance - BEHIND_THE_MUZZLE).max(0.5);
-    let evenly = |distance: f32| {
-        let air = air::transmission(f64::from(distance));
-        air.map(|a| a / distance)
-    };
-    let muffled = if direct.gains[2] * direct.distance < 0.1 {
-        0.05
-    } else {
-        1.0
-    };
-    let gains = evenly(distance).map(|g| g * muffled);
+    let mut first = f64::INFINITY;
+    for path in ways {
+        let distance = (path.distance - BEHIND_THE_MUZZLE).max(0.5);
+        let nearer = path.distance / distance / path.lean;
+        let at = shot.at + frames(distance);
+        first = first.min(at);
+        play(Voice {
+            wave: wave.clone(),
+            at,
+            into: head.ears(path.from, path.gains.map(|g| g * nearer)),
+        });
+    }
     play(Voice {
         wave: wave.clone(),
-        at: shot.at + frames(distance),
-        into: head.ears(direct.from, gains),
-    });
-    play(Voice {
-        wave: wave.clone(),
-        at: shot.at
-            + frames(distance)
-            + f64::from((room::RINGS_AFTER - site.head_start) * OUTPUT_RATE as f32),
-        into: Destination::Place([muffled; 3]),
+        at: first + f64::from((room::RINGS_AFTER - site.head_start) * OUTPUT_RATE as f32),
+        into: Destination::Place(fed),
     });
 }
 
@@ -790,19 +808,73 @@ mod tests {
     fn a_wall_in_the_way_takes_the_treble_first() {
         let round = round(Muzzle::FlashHider);
         let shot = shot(&round, [0.0, 40.0, 0.0], [1.0, 0.0, 0.0], false);
-        let clear = direct_path(&shot, &listener(), &Between::Nothing).gains;
+        let clear = ways(&shot, &listener(), &Between::Nothing).0.gains;
         let wall = Between::Wall {
             around: Some([3.0, 20.0, 0.0]),
             shared: 0.0,
             thickness: 0.2,
             material: Material::Concrete,
         };
-        let shaded = direct_path(&shot, &listener(), &wall).gains;
+        let shaded = ways(&shot, &listener(), &wall).0.gains;
         assert!(shaded[0] < 0.5 * clear[0], "{shaded:?} {clear:?}");
         assert!(
             shaded[2] / clear[2] < 0.7 * shaded[0] / clear[0],
             "{shaded:?} {clear:?}"
         );
+    }
+
+    #[test]
+    fn what_comes_through_a_wall_does_not_wait_for_what_goes_round() {
+        let round = round(Muzzle::FlashHider);
+        let shot = shot(&round, [0.0, 4.0, 0.0], [1.0, 0.0, 0.0], false);
+        let wall = Between::Wall {
+            around: Some([6.0, 2.0, 0.0]),
+            shared: 0.0,
+            thickness: 0.1,
+            material: Material::Plaster,
+        };
+        let (louder, other) = ways(&shot, &listener(), &wall);
+        let mut ways = [louder, other.unwrap()];
+        ways.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        let [through, round] = ways;
+        assert!((through.distance - 4.0).abs() < 1e-3 && through.from[1] > 0.99);
+        assert!((round.distance - 160f32.sqrt()).abs() < 1e-3 && round.from[0] > 0.9);
+    }
+
+    /// The slide fades into a wall's shadow as the blast does, at any lean.
+    #[test]
+    fn the_action_has_no_edge_to_fall_off() {
+        let round = round(Muzzle::FlashHider);
+        let level = |thickness: f32| {
+            let shot = shot(&round, [0.0, 3.0, 0.0], [0.0, 1.0, 0.0], false);
+            let wall = Between::Wall {
+                around: None,
+                shared: 0.0,
+                thickness,
+                material: Material::Fabric,
+            };
+            let (direct, other) = ways(&shot, &listener(), &wall);
+            let mut loud = 0.0f32;
+            working_action(
+                &shot,
+                std::iter::once(&direct).chain(&other),
+                [0.0; 3],
+                &field(),
+                &Head::new(&listener()),
+                &mut |v| {
+                    if let Destination::Ears(ears) = v.into {
+                        loud += ears[0].1[2];
+                    }
+                },
+            );
+            loud
+        };
+        let mut before = level(0.004);
+        for i in 1..60 {
+            let now = level(0.004 * 1.06f32.powi(i));
+            assert!(now <= before && now > 0.8 * before, "{i}: {now} {before}");
+            before = now;
+        }
     }
 
     #[test]
@@ -817,7 +889,7 @@ mod tests {
                 thickness: 0.2,
                 material: Material::Concrete,
             };
-            let direct = direct_path(&shot, &listener(), &wall);
+            let (direct, _) = ways(&shot, &listener(), &wall);
             reverberant(&shot, &listener(), &direct, &site, Some(shared))[1]
         };
         assert!(
@@ -833,6 +905,10 @@ mod tests {
     fn a_shot_in_a_hall_rings_out_of_its_door() {
         let round = round(Muzzle::FlashHider);
         let hall = hall();
+        let theirs = Beyond {
+            site: &hall,
+            number: 7,
+        };
         let heard = |shared, around| {
             let wall = Between::Wall {
                 around: Some([0.0, 12.0, 0.0]),
@@ -845,7 +921,7 @@ mod tests {
                 ..shot(&round, [5.0, 15.0, 0.0], [0.0, 1.0, 0.0], false)
             };
             let mut mixer = Mixer::microphone();
-            mixer.enter_beyond(Place::new(&hall.room));
+            mixer.enter_beyond(7, Place::new(&hall.room));
             voices(&shot, &field(), &wall)
                 .into_iter()
                 .for_each(|v| mixer.play(v));
@@ -854,8 +930,8 @@ mod tests {
             let late = &out[9_600..];
             late.iter().flatten().map(|x| x * x).sum::<f32>()
         };
-        let (silent, closed) = (heard(0.06, None), heard(0.0, Some(&hall)));
-        let (door, gate) = (heard(0.06, Some(&hall)), heard(0.24, Some(&hall)));
+        let (silent, closed) = (heard(0.06, None), heard(0.0, Some(theirs)));
+        let (door, gate) = (heard(0.06, Some(theirs)), heard(0.24, Some(theirs)));
         assert!(door > 30.0 * silent, "{door} {silent}");
         assert!(door > 10.0 * closed && closed > 0.0, "{door} {closed}");
         assert!((2.0..6.0).contains(&(gate / door)), "{gate} {door}");

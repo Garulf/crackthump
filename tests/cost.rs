@@ -7,7 +7,7 @@ use crackthump::arsenal::gun;
 use crackthump::interior::calibrate;
 use crackthump::mixer::{Mixer, OUTPUT_RATE, Place};
 use crackthump::rng::Rng;
-use crackthump::scene::{Listener, Round, Shot, Site, compose};
+use crackthump::scene::{Beyond, Listener, Round, Shot, Site, compose};
 
 /// A firefight: the listener and three others all firing full automatic in a
 /// street for four seconds, one of them in a room round a corner.
@@ -48,7 +48,11 @@ fn a_firefight() {
     };
     let mut mixer = Mixer::new();
     mixer.enter(Place::new(&site.room));
-    mixer.enter_beyond(Place::new(&theirs.room));
+    let next_door = Beyond {
+        site: &theirs,
+        number: 0,
+    };
+    mixer.enter_beyond(0, Place::new(&theirs.room));
     let (mut composing, mut mixing, mut worst, mut shots, mut voices) = (0.0, 0.0, 0.0f64, 0, 0);
     const SECONDS: usize = 4;
     let mut block = [[0.0f32; 2]; 480];
@@ -59,7 +63,7 @@ fn a_firefight() {
                 let at = (mixer.now() + 480) as f64;
                 let round = &rounds[rng.below(4)];
                 let (between, around) = if shooter == 3 {
-                    (hidden, Some(&theirs))
+                    (hidden, Some(next_door))
                 } else {
                     (Between::Nothing, None)
                 };
