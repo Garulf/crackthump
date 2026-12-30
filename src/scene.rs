@@ -292,7 +292,8 @@ fn ring_early<'a>(
 }
 
 /// The blast in `site`. What `hear` gets last is for the place's lines. If more
-/// is heard from some time on, `grows`, they are sent the rest then.
+/// is heard from some time on, `grows`, they are sent the rest then. Far from the
+/// shot more comes the longer it rings: there they are sent it in two halves.
 fn ring_of_blast<'a>(
     round: &'a Round,
     site: &Site,
@@ -302,17 +303,33 @@ fn ring_of_blast<'a>(
     grows: Option<f32>,
     hear: &mut dyn FnMut(&Flown, f32, [f32; 3], bool),
 ) {
+    /// So much more energy in the second half is worth a voice.
+    const MORE: f32 = 1.1;
     let tail = ring_early(site, there, waves.clone(), &strength, hear);
-    let grows = grows.filter(|when| *when > tail.rings());
-    let half_over = tail.rings() + std::f32::consts::LN_2 * site.room.lateness[1];
-    let until = |when: f32| half_over.min(0.5 * (tail.rings() + when));
-    let before = strength(grows.map_or(half_over, until), None);
+    // When a part of what the lines ring with is over: each half is as strong
+    // as in its own middle.
+    let over = |part: f32| tail.rings() - site.room.lateness[1] * (1.0 - part).ln();
+    let strength = |when: f32| strength(when, None);
+    let (first, more) = match grows.filter(|when| *when > tail.rings()) {
+        Some(when) => {
+            let before = strength(over(0.5).min(0.5 * (tail.rings() + when)));
+            (before, Some((when, strength(when) - before)))
+        }
+        None => {
+            let halves = [0.25, 0.75].map(|part| strength(over(part)));
+            if halves[1] > MORE * halves[0] {
+                (halves[0], Some((over(0.5), halves[1] - halves[0])))
+            } else {
+                (strength(over(0.5)), None)
+            }
+        }
+    };
     // What reverberates has been scattered already.
     let late = &round.thrown.smeared[site.scattered()][0];
-    let left = tail.left.map(|left| before.sqrt() * left);
+    let left = tail.left.map(|left| first.sqrt() * left);
     hear(late, tail.sent, left, true);
-    if let Some((when, wave)) = grows.zip(waves.last()) {
-        let (at, left) = tail.sends_more(site, when, strength(when, None) - before);
+    if let Some(((when, energy), wave)) = more.zip(waves.last()) {
+        let (at, left) = tail.sends_more(site, when, energy);
         hear(wave, at, left, true);
     }
 }
