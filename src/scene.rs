@@ -15,6 +15,7 @@ use crate::map::Map;
 use crate::mixer::{Bearing, Destination, OUTPUT_RATE, Out, Place, Voice, Wave};
 use crate::rng::Rng;
 use crate::room::{self, Room, View, WAYS, anywhere};
+use crate::search;
 use crate::shockwave::{self, Crack};
 
 /// The distances a round's blast is kept for, with all that the air has done
@@ -957,6 +958,9 @@ struct Threshold {
     /// How much of what rings around the listener is from there, by the bins of
     /// [`room::Room::comes`].
     there: [f32; room::BINS + 1],
+    /// How far that goes for the last of it: well out of the door the map tells
+    /// better how much gets there.
+    holds: f32,
 }
 
 impl Threshold {
@@ -979,7 +983,9 @@ impl Threshold {
                 .map(|(way, share)| share * (sign * dot(*way, leads)).max(0.0).powi(2))
                 .sum()
         };
+        let out = (-past / search::BEFORE_A_DOOR).clamp(0.0, 1.0);
         Some(Self {
+            holds: 1.0 - out * out,
             let_in: (lean.powi(2) * taken_up(area, length(to)) / leads_in(area, past)).min(1.0),
             farther: length(to).min(length(sub(listener.position, shot.muzzle))),
             there: site.room.comes.map(|shares| {
@@ -1004,7 +1010,10 @@ impl Threshold {
     /// their place.
     fn rings(&self, near: f32, after: f32) -> f32 {
         let bin = (after / room::BIN) as usize;
-        let part = self.there[bin.min(room::BINS)];
+        let part = match self.there.get(bin) {
+            Some(part) if bin < room::BINS => *part,
+            _ => self.holds * self.there[room::BINS],
+        };
         (1.0 - part) * near + part * self.let_in
     }
 }

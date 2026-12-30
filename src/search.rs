@@ -20,6 +20,8 @@ pub trait Look {
 
 /// The directions a gun looks in for a way out.
 const WAYS_OUT: usize = 32;
+/// How far before a door that is at their back the listener may be, m.
+pub(crate) const BEFORE_A_DOOR: f32 = 2.1;
 /// A bend goes by a corner this far from the wall, m.
 pub const OFF_THE_WALL: f32 = 0.15;
 /// How far a gun looks round itself, m.
@@ -1676,7 +1678,7 @@ impl Search {
         view: &Outlook<LEVEL>,
     ) -> Result<Step, L::Error> {
         /// How far they may be past the door, or before it, m.
-        const NEAR: [f32; 2] = [0.4, 2.1];
+        const NEAR: [f32; 2] = [0.4, BEFORE_A_DOOR];
         /// Of what is far off only the way there counts, m.
         const SEEN: f32 = 8.0;
         /// So near to it they end on the face of the wall, m.
