@@ -11,7 +11,7 @@ use crate::arsenal::{Gun, Muzzle};
 use crate::blast::{self, Directivity};
 use crate::gas::RATE;
 use crate::interior::Burn;
-use crate::mixer::{Destination, OUTPUT_RATE, Out, Place, Voice, Wave};
+use crate::mixer::{Bearing, Destination, OUTPUT_RATE, Out, Place, Voice, Wave};
 use crate::rng::Rng;
 use crate::room::{self, Room, Spread, View, anywhere};
 use crate::shockwave::{self, Crack};
@@ -246,13 +246,14 @@ fn ring_of_bullet<'a>(
         true,
     );
     let mut since = tail.rings();
-    for knot in room::KNOTS {
+    // Off other walls each time: the same wave again would be heard as one.
+    for (knot, wave) in room::KNOTS.into_iter().zip(&trail.spread) {
         let by_then = strength(knot, None);
         if knot > since && by_then > before {
             let when = 0.5 * (since + knot);
             let part = (by_then - before).sqrt();
             let left = site.left_by(when).map(|left| part * left);
-            hear(late, tail.sent + when - tail.rings(), left, true);
+            hear(wave, tail.sent + when - tail.rings(), left, true);
             before = by_then;
         }
         since = since.max(knot);
@@ -1077,7 +1078,7 @@ fn ringing_out(
     let round = shot.round;
     let leaning = |way: Vec3| round.directivity.towards(dot(way, shot.aim));
     let out = Out {
-        side: dot(mouth.from, head.right),
+        from: Bearing::new(mouth.from, head.right),
         wide: (mouth.wide / 2.0).atan2(mouth.outside).sin(),
     };
     let mut hear = |wave: &Wave, when: f32, inside: [f32; 3], in_lines: bool| {
@@ -1351,7 +1352,7 @@ impl Head {
 
     pub fn ears(&self, from: Vec3, gains: [f32; 3]) -> Destination {
         Destination::Head {
-            side: dot(from, self.right),
+            from: Bearing::new(from, self.right),
             gains,
             pace: self.pace,
         }

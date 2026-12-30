@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, LazyLock};
 
+use crate::acoustics::{Vec3, dot};
 use crate::air;
 use crate::ears::Ears;
 use crate::head::{self, EachEar};
@@ -27,6 +28,9 @@ const PLAIN: f32 = 1.0;
 /// A voice this much weaker than the strongest of now is not heard.
 const DROWNED: f32 = 3e-4;
 const PLACES: usize = 3;
+/// All that can be over in one go: what is here, and as much again just handed
+/// over.
+const MOST_SPENT: usize = 2 * MOST_COMING + MOST_VOICES + PLACES + PLACES_BEYOND + 2 * LEAVING;
 /// Places heard from outside at once.
 pub const PLACES_BEYOND: usize = 8;
 
@@ -70,7 +74,7 @@ pub enum Destination {
     /// The ears of a head, as [`head::ears`] has it: from which side, and at
     /// which pace of the world it is thought to come in.
     Head {
-        side: f32,
+        from: Bearing,
         gains: [f32; 3],
         pace: f32,
     },
@@ -87,11 +91,33 @@ pub enum Destination {
     },
 }
 
+/// Where a sound comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bearing {
+    /// As for [`head::ears`], the way the head was turned when the sound was
+    /// thought of.
+    pub side: f32,
+    /// The way there, for when the head has turned since ([`Mixer::face`]).
+    pub way: Vec3,
+}
+
+impl Bearing {
+    pub fn new(way: Vec3, right: Vec3) -> Self {
+        Self {
+            side: dot(way, right),
+            way,
+        }
+    }
+
+    fn for_head(self, right: Option<Vec3>) -> Self {
+        right.map_or(self, |right| Self::new(self.way, right))
+    }
+}
+
 /// Where a place's ringing comes from, for a listener outside.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Out {
-    /// As for [`head::ears`].
-    pub side: f32,
+    pub from: Bearing,
     /// How far to each side of its middle it reaches, seen from the listener:
     /// the sine of the angle.
     pub wide: f32,
@@ -102,7 +128,7 @@ impl Destination {
     pub fn ears(&self) -> Option<EachEar> {
         match *self {
             Self::Ears(ears) => Some(ears),
-            Self::Head { side, gains, pace } => Some(head::ears(side, gains, pace)),
+            Self::Head { from, gains, pace } => Some(head::ears(from.side, gains, pace)),
             Self::Place(_) | Self::Beyond { .. } => None,
         }
     }
@@ -198,8 +224,8 @@ pub struct Playing {
     bands: [Bands; 2],
     /// The most it can come to, Pa: at an ear, or what a place is sent.
     loud: f32,
-    /// The world's pace when it arrived.
-    pace: f32,
+    /// The world's pace when it arrived, once it has.
+    pace: Option<f32>,
 }
 
 impl Playing {
@@ -212,19 +238,23 @@ impl Playing {
         self.voice.at += frames;
     }
 
-    /// It comes in at `pace`: when that is not the one it was thought to, a
-    /// head is another for it.
-    fn arrive(&mut self, pace: f32, crossover: &Crossover) {
+    /// It comes in at `pace` to a head turned to have `right` there: when that is
+    /// not what it was thought to, it is another head to it.
+    fn arrive(&mut self, pace: f32, right: Option<Vec3>, crossover: &Crossover) {
         const ALIKE: f32 = 1.1;
-        self.pace = pace;
+        const TURNED: f32 = 0.02;
+        self.pace = Some(pace);
         if let Destination::Head {
-            side,
+            from,
             gains,
             pace: thought,
         } = self.voice.into
-            && (pace > ALIKE * thought || thought > ALIKE * pace)
         {
-            self.ears = fitted(crossover, head::ears(side, gains, pace));
+            let side = from.for_head(right).side;
+            let is_alike = pace <= ALIKE * thought && thought <= ALIKE * pace;
+            if !is_alike || (side - from.side).abs() > TURNED {
+                self.ears = fitted(crossover, head::ears(side, gains, pace));
+            }
         }
     }
 
@@ -257,7 +287,7 @@ impl From<Voice> for Playing {
         }
         Self {
             loud,
-            pace: 1.0,
+            pace: None,
             voice,
             ears,
             bands: [Bands::default(); 2],
@@ -298,6 +328,8 @@ pub struct Mixer {
     /// The places heard from outside.
     beyond: Vec<Beyond>,
     send: Vec<f32>,
+    /// Which way the listener's right is, once it was told.
+    right: Option<Vec3>,
     world: Vec<[f32; 2]>,
     pace: Pace,
     /// Frames since the world stood still.
@@ -329,11 +361,12 @@ impl Mixer {
             places: Vec::with_capacity(PLACES + LEAVING),
             beyond: Vec::with_capacity(PLACES_BEYOND + LEAVING),
             send: vec![0.0; BLOCK],
+            right: None,
             world: vec![[0.0; 2]; BLOCK],
             pace: Pace::new(BLOCK),
             still: 0,
             ears: Some(Ears::new()),
-            spent: Vec::with_capacity(MOST_COMING),
+            spent: Vec::with_capacity(MOST_SPENT),
         }
     }
 
@@ -357,6 +390,12 @@ impl Mixer {
     /// glides there. At 0 it stands still, unheard.
     pub fn set_pace(&mut self, pace: f32) {
         self.pace.set(pace);
+    }
+
+    /// Turns the listener: from here on `right` is to their right, for all that
+    /// has not come in yet.
+    pub fn face(&mut self, right: Vec3) {
+        self.right = Some(right);
     }
 
     /// The world's frame the next [`Self::render`] starts with.
@@ -404,7 +443,6 @@ impl Mixer {
             let Some(Coming(mut faintest)) = self.coming.pop() else {
                 break;
             };
-            faintest.arrive(self.pace.now(), &self.crossover);
             if faintest.loud >= DROWNED * strongest {
                 if self.playing.len() < MOST_VOICES {
                     self.playing.push(faintest);
@@ -418,6 +456,9 @@ impl Mixer {
                 }
             }
             self.discard(Spent::Wave(faintest.voice.wave));
+        }
+        for new in self.playing.iter_mut().filter(|p| p.pace.is_none()) {
+            new.arrive(self.pace.now(), self.right, &self.crossover);
         }
     }
 
@@ -453,7 +494,7 @@ impl Mixer {
     /// whose late voices then ring nowhere.
     pub fn enter_beyond(&mut self, number: u32, place: Place) {
         if self.beyond.len() == self.beyond.capacity() {
-            let first = self.beyond.iter().position(|b| b.place.level < 1.0);
+            let first = self.beyond.iter().position(|b| b.place.falls > 0.0);
             let left = self.beyond.remove(first.unwrap_or(0));
             self.discard(Spent::Place(left.place));
         }
@@ -526,7 +567,7 @@ impl Mixer {
                     let Some(beyond) = newest else {
                         continue;
                     };
-                    beyond.turn_to(out, playing.pace, &self.crossover);
+                    beyond.out = Some(out);
                     beyond.is_sent = true;
                     send = &mut beyond.send;
                 }
@@ -547,6 +588,7 @@ impl Mixer {
                 place.add((i == newest).then_some(&self.send[..block.len()]), block);
             }
             for beyond in &mut self.beyond {
+                beyond.turn(self.pace.now(), self.right, &self.crossover);
                 beyond.add(&self.crossover, block);
             }
             self.let_go();
@@ -573,8 +615,9 @@ impl Playing {
         let bands = &mut self.bands;
         match self.voice.into {
             Destination::Ears(_) | Destination::Head { .. } => {
+                let pace = self.pace.unwrap_or(1.0);
                 for (ear, (late, gains)) in self.ears.into_iter().enumerate() {
-                    let begin = begin - self.pace * late * OUTPUT_RATE as f32 * PER_FRAME;
+                    let begin = begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
                     read(wave, begin, block.len(), |i, x| {
                         block[i][ear] += crossover.weigh(&mut bands[ear], x, gains);
                     });
@@ -651,9 +694,11 @@ struct Beyond {
     /// What the voices of this block bring it, if any do.
     send: [f32; BLOCK],
     is_sent: bool,
-    /// Where the shot heard last let it out and at which pace, what each ear
-    /// gets of that, and what they get now, which follows it.
-    from: Option<(Out, f32)>,
+    /// Where the shot heard last let it out.
+    out: Option<Out>,
+    /// Which way that is from the head and at which pace, what each ear gets of
+    /// it, and what they get now, which follows it.
+    heard_from: Option<(Out, f32)>,
     towards: Heard,
     now: Heard,
     bands: [Bands; 2],
@@ -682,7 +727,7 @@ impl Heard {
         let alike = (x.sin() / x).max(0.0);
         let frames = pace * OUTPUT_RATE as f32;
         Self {
-            ears: fitted(crossover, head::ears(out.side, [1.0; 3], pace))
+            ears: fitted(crossover, head::ears(out.from.side, [1.0; 3], pace))
                 .map(|(late, gains)| (late * frames, gains)),
             parts: [0.5 * (1.0 + alike), 0.5 * (1.0 - alike)].map(f32::sqrt),
         }
@@ -707,7 +752,8 @@ impl Beyond {
             place,
             send: [0.0; BLOCK],
             is_sent: false,
-            from: None,
+            out: None,
+            heard_from: None,
             towards: Heard::default(),
             now: Heard::default(),
             bands: [Bands::default(); 2],
@@ -715,10 +761,15 @@ impl Beyond {
         }
     }
 
-    fn turn_to(&mut self, out: Out, pace: f32, crossover: &Crossover) {
-        if self.from != Some((out, pace)) {
-            self.from = Some((out, pace));
-            self.towards = Heard::new(out, pace, crossover);
+    fn turn(&mut self, pace: f32, right: Option<Vec3>, crossover: &Crossover) {
+        let Some(out) = self.out else {
+            return;
+        };
+        let from = out.from.for_head(right);
+        let now = Some((Out { from, ..out }, pace));
+        if self.heard_from != now {
+            self.heard_from = now;
+            self.towards = Heard::new(Out { from, ..out }, pace, crossover);
         }
     }
 
@@ -1219,14 +1270,20 @@ mod tests {
             out
         };
         let (ahead, right) = (0.0, 1.0);
-        let near = |side| heard(Out { side, wide: 0.03 });
+        let near = |side| {
+            let from = Bearing {
+                side,
+                way: [0.0; 3],
+            };
+            heard(Out { from, wide: 0.03 })
+        };
         assert!(alike(&near(ahead), 0) > 0.95);
         let late = ((0.0875 / 343.0) * (1.0 + std::f32::consts::FRAC_PI_2) * 48_000.0) as usize;
         let sideways = near(right);
         assert!(alike(&sideways, late) > 0.8, "{}", alike(&sideways, late));
         let all_round = heard(Out {
-            side: 0.0,
             wide: 1.0,
+            ..Out::default()
         });
         assert!(alike(&all_round, 0).abs() < 0.2);
         let energy = |out: &[[f32; 2]]| out.iter().flatten().map(|x| x * x).sum::<f32>();
@@ -1393,7 +1450,7 @@ mod tests {
                 wave: click(),
                 at: mixer.now() as f64 + 100.0,
                 into: Destination::Head {
-                    side: 1.0,
+                    from: Bearing::new([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
                     gains: [1.0; 3],
                     pace: thought,
                 },
@@ -1402,6 +1459,97 @@ mod tests {
             out
         };
         assert_eq!(heard(1.0), heard(0.1));
+    }
+
+    /// How much louder it is on the right, dB.
+    fn to_the_right(out: &[[f32; 2]]) -> f32 {
+        let energy = |ear: usize| out.iter().map(|x| x[ear] * x[ear]).sum::<f32>();
+        10.0 * (energy(1) / energy(0)).log10()
+    }
+
+    const EAST: Vec3 = [1.0, 0.0, 0.0];
+    const WEST: Vec3 = [-1.0, 0.0, 0.0];
+
+    /// They turn round while it is on its way.
+    #[test]
+    fn a_voice_comes_from_where_it_is_when_it_comes() {
+        let heard = |thought: Vec3, turned: Option<Vec3>| {
+            let mut mixer = Mixer::microphone();
+            mixer.play(Voice {
+                wave: click(),
+                at: 9_000.0,
+                into: Destination::Head {
+                    from: Bearing::new(EAST, thought),
+                    gains: [1.0; 3],
+                    pace: 1.0,
+                },
+            });
+            let mut out = vec![[0.0f32; 2]; 12_000];
+            mixer.render(&mut out[..4_800]);
+            if let Some(right) = turned {
+                mixer.face(right);
+            }
+            mixer.render(&mut out[4_800..]);
+            out
+        };
+        assert!(to_the_right(&heard(EAST, None)) > 3.0);
+        assert!(to_the_right(&heard(EAST, Some(WEST))) < -3.0);
+        assert_eq!(heard(EAST, Some(WEST)), heard(WEST, None));
+    }
+
+    fn a_shot_next_door(place: u32, way: Vec3) -> Voice {
+        Voice {
+            wave: click(),
+            at: 100.0,
+            into: Destination::Beyond {
+                place,
+                gains: [1.0; 3],
+                out: Out {
+                    from: Bearing::new(way, EAST),
+                    wide: 0.03,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn a_ringing_place_turns_and_slows_with_the_world() {
+        let heard = |right: Vec3, before: f32, after: f32| {
+            let mut mixer = Mixer::microphone();
+            mixer.enter_beyond(1, hall());
+            mixer.set_pace(before);
+            let mut out = vec![[0.0f32; 2]; 48_000];
+            mixer.render(&mut out[..1]);
+            mixer.play(a_shot_next_door(1, EAST));
+            mixer.render(&mut out[..12_000]);
+            mixer.set_pace(after);
+            mixer.face(right);
+            mixer.render(&mut out[12_000..]);
+            out.split_off(24_000)
+        };
+        // Frames by which the left ear is behind.
+        let behind =
+            |out: &[[f32; 2]]| (0..300).max_by(|a, b| alike(out, *a).total_cmp(&alike(out, *b)));
+        for (before, after) in [(1.0, 1.0), (1.0, 0.155), (0.155, 0.155), (0.155, 1.0)] {
+            let behind = behind(&heard(EAST, before, after)).unwrap();
+            assert!((25..=45).contains(&behind), "{behind}: {before} to {after}");
+        }
+        let (stayed, turned) = (heard(EAST, 1.0, 1.0), heard(WEST, 1.0, 1.0));
+        let sum = to_the_right(&stayed) + to_the_right(&turned);
+        assert!(to_the_right(&stayed) > 3.0 && sum.abs() < 1.0, "{sum}");
+    }
+
+    #[test]
+    fn a_place_that_rings_on_is_not_the_one_to_go() {
+        let mut mixer = Mixer::microphone();
+        let most = PLACES_BEYOND as u32;
+        for number in (0..most).chain(most + 1..most + 1 + LEAVING as u32 + 1) {
+            mixer.enter_beyond(number, hall());
+        }
+        mixer.play(a_shot_next_door(0, EAST));
+        let mut out = vec![[0.0f32; 2]; 12_000];
+        mixer.render(&mut out);
+        assert!(out.iter().flatten().any(|x| x.abs() > 1e-3));
     }
 
     #[test]
