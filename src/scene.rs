@@ -62,7 +62,9 @@ pub struct Round {
 /// What comes back of the shock that a metre of the bullet's flight leaves.
 struct Trail {
     spread: [Wave; room::BINS],
-    smeared: [Wave; SMEARS.len()],
+    smeared: [[Wave; ALIKE]; SMEARS.len()],
+    /// That of each of these waves, Pa^2 s.
+    energy: f32,
     /// What its energy counts for against that of a blast at a metre.
     counts: f32,
 }
@@ -80,7 +82,8 @@ impl Round {
             let wave: Vec<f32> = lead.map(|_| 0.0).chain(wave).collect();
             Trail {
                 spread: std::array::from_fn(|_| spread(&wave, rng).into()),
-                smeared: SMEARS.map(|s| smear(&wave, s, rng).into()),
+                smeared: SMEARS.map(|s| std::array::from_fn(|_| smear(&wave, s, rng).into())),
+                energy: wave.iter().map(|p| p * p).sum::<f32>() / RATE as f32,
                 counts: counts as f32,
             }
         });
@@ -234,7 +237,7 @@ fn ring_of_bullet<'a>(
 ) {
     let strength = |after: f32, set_out| trail.counts * flight.rings(after, set_out);
     let tail = ring_early(site, there, waves, strength, hear);
-    let late = &trail.smeared[site.scattered()];
+    let late = &trail.smeared[site.scattered()][0];
     let mut before = strength(tail.rings(), None);
     hear(
         late,
@@ -263,6 +266,11 @@ fn nearest_smear(seconds: f32) -> usize {
         .iter()
         .position(|s| f64::from(seconds) < 2.0 * s)
         .unwrap_or(SMEARS.len() - 1)
+}
+
+/// How late what is smeared like [`SMEARS`]`[index]` comes on average, frames.
+fn smeared_late(index: usize) -> f64 {
+    0.5 * SMEARS[index] * f64::from(OUTPUT_RATE)
 }
 
 /// The echo of `wave` off something rough: many small copies over `seconds`,
@@ -474,11 +482,15 @@ pub fn compose(
                 &mut play,
             );
         }
-        for (path, smear) in echoes(shot, listener, site, way_in, from_gun) {
-            let smear = nearest_smear(smear);
+        for (path, smear, begins) in echoes(shot, listener, site, way_in, from_gun).gathered() {
             let wave = round.smeared[smear][like_it[smear] % ALIKE].clone();
             like_it[smear] += 1;
-            hear(wave, path.gains, &path, rng, &mut play);
+            let gains = unsteady(path.gains, path.distance, rng);
+            play(Voice {
+                wave,
+                at: shot.at + begins,
+                into: head.ears(path.from, gains),
+            });
         }
     }
     let Fed {
@@ -529,6 +541,7 @@ pub fn compose(
     }
     if !matches!(between, Between::Wall { .. }) {
         passing_bullet(shot, listener, site, &ours, &head, &mut play);
+        scattered_shock(shot, listener, site, &ours, &head, &mut play);
     }
 }
 
@@ -748,30 +761,36 @@ fn mirrored(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn) -> Ve
 }
 
 /// What the rough parts of the surroundings throw back, gathered into a few
-/// groups by when they arrive: each path with how long it is smeared over. The
-/// place is the listener's, or as the gun sees it.
-fn echoes(
-    shot: &Shot,
-    listener: &Listener,
-    site: &Site,
-    way_in: &WayIn,
-    from_gun: bool,
-) -> Vec<(Path, f32)> {
-    struct Group {
-        energy: [f32; 3],
-        distance: f32,
-        from: Vec3,
-        weight: f32,
+/// groups by how far it has come.
+struct Echoes {
+    groups: [Option<Group>; MOST_ECHOES],
+    /// What of it comes first, m.
+    first: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Group {
+    energy: [f32; 3],
+    /// The shortest, and all summed by `weight`.
+    first: f32,
+    distance: f32,
+    from: Vec3,
+    weight: f32,
+}
+
+impl Echoes {
+    fn new(first: f32) -> Self {
+        Self {
+            groups: [None; MOST_ECHOES],
+            first: first.clamp(1.0, 8.0),
+        }
     }
-    let mut groups: Vec<Option<Group>> = (0..MOST_ECHOES).map(|_| None).collect();
-    let shortest = length(sub(listener.position, shot.muzzle)).max(1.0);
-    for hit in site.around.even_hits() {
-        let Some((distance, energy)) = scattered(shot, listener, hit, way_in, from_gun) else {
-            continue;
-        };
-        let slot = ((distance / shortest.min(8.0)).max(1.0).log2() * 2.5) as usize;
-        let group = groups[slot.min(MOST_ECHOES - 1)].get_or_insert(Group {
+
+    fn add(&mut self, from: Vec3, distance: f32, energy: [f32; 3]) {
+        let slot = ((distance / self.first).max(1.0).log2() * 2.5) as usize;
+        let group = self.groups[slot.min(MOST_ECHOES - 1)].get_or_insert(Group {
             energy: [0.0; 3],
+            first: distance,
             distance: 0.0,
             from: [0.0; 3],
             weight: 0.0,
@@ -780,14 +799,16 @@ fn echoes(
         for (sum, e) in group.energy.iter_mut().zip(energy) {
             *sum += e;
         }
+        group.first = group.first.min(distance);
         group.distance += weight * distance;
-        group.from = along(group.from, unit(sub(hit.point, listener.position)), weight);
+        group.from = along(group.from, from, weight);
         group.weight += weight;
     }
-    groups
-        .into_iter()
-        .flatten()
-        .map(|g| {
+
+    /// Each with which of [`SMEARS`] it is like and the frame that begins in: its
+    /// middle comes when the group does.
+    fn gathered(self) -> impl Iterator<Item = (Path, usize, f64)> {
+        self.groups.into_iter().flatten().map(|g| {
             let distance = g.distance / g.weight;
             let path = Path {
                 distance,
@@ -795,9 +816,25 @@ fn echoes(
                 lean: 1.0,
                 gains: g.energy.map(f32::sqrt),
             };
-            (path, 0.3 * distance / air::SOUND_SPEED as f32)
+            let long = 0.3 * distance / air::SOUND_SPEED as f32;
+            let smear = nearest_smear(long);
+            let begins = frames(distance) - smeared_late(smear);
+            (path, smear, begins.max(frames(g.first)))
         })
-        .collect()
+    }
+}
+
+/// The shot itself off the rough parts of a place, which is the listener's, or
+/// as the gun sees it.
+fn echoes(shot: &Shot, listener: &Listener, site: &Site, way_in: &WayIn, from_gun: bool) -> Echoes {
+    let mut echoes = Echoes::new(length(sub(listener.position, shot.muzzle)));
+    for hit in site.around.even_hits() {
+        if let Some((distance, energy)) = scattered(shot, listener, hit, way_in, from_gun) {
+            let from = unit(sub(hit.point, listener.position));
+            echoes.add(from, distance, energy);
+        }
+    }
+    echoes
 }
 
 /// The way over one patch of the surroundings and the energy it brings, as
@@ -1105,10 +1142,7 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
     let wide = shared * std::f32::consts::TAU * inside;
     let opening = taken_up(wide * HIGH, outside);
     let whole = wall_of(theirs.room.mean_path);
-    let wall = taken_up(
-        whole,
-        (straight - 0.75 * theirs.room.mean_path).max(1.0),
-    );
+    let wall = taken_up(whole, (straight - 0.75 * theirs.room.mean_path).max(1.0));
     let walls = through(material, thickness);
     let by_the_wall = |b: usize| wall * walls[b] * walls[b];
     let seen = std::array::from_fn(|b| opening + by_the_wall(b));
@@ -1154,6 +1188,69 @@ fn working_action<'a>(
     });
 }
 
+/// The bullet's shock as it reaches `ear`, and where on its way it was made.
+fn shock_at(shot: &Shot, ear: Vec3) -> Option<(Crack, Vec3)> {
+    let to = sub(ear, shot.muzzle);
+    let ahead = dot(to, shot.aim);
+    let aside = (dot(to, to) - ahead * ahead).max(0.0).sqrt();
+    let crack = shockwave::crack(
+        shot.gun.cartridge,
+        shot.round.velocity,
+        f64::from(ahead),
+        f64::from(aside),
+        f64::from(shot.range),
+    )?;
+    let made = along(shot.muzzle, shot.aim, crack.made_at as f32);
+    Some((crack, made))
+}
+
+/// The bullet's shock off the rough parts of what is round the listener, each
+/// as it sweeps over them: that reaches those whom it passes by.
+fn scattered_shock(
+    shot: &Shot,
+    listener: &Listener,
+    site: &Site,
+    way_in: &WayIn,
+    head: &Head,
+    play: &mut dyn FnMut(Voice),
+) {
+    let Some(trail) = &shot.round.trail else {
+        return;
+    };
+    /// Nothing of it is before this, m.
+    const FIRST: f32 = 4.0;
+    let mut echoes = Echoes::new(FIRST);
+    for hit in site.around.even_hits() {
+        let let_in = way_in.by(hit.point);
+        let Some((crack, made)) = shock_at(shot, hit.point).filter(|_| let_in > 0.0) else {
+            continue;
+        };
+        let facing = -dot(unit(sub(hit.point, made)), hit.normal);
+        if facing <= 0.0 {
+            continue;
+        }
+        let surface = hit.material.surface();
+        let flown = crack.distance as f32 + hit.distance;
+        let air = air::transmission(f64::from(flown));
+        // As for the shot itself, but it does not thin out as from a point.
+        let share =
+            4.0 / DIRECTIONS as f32 * facing * let_in * crack.energy() as f32 / trail.energy;
+        let kept = surface.kept();
+        echoes.add(
+            unit(sub(hit.point, listener.position)),
+            (crack.made_after * air::SOUND_SPEED) as f32 + flown,
+            std::array::from_fn(|b| share * surface.scatter * kept[b] * air[b] * air[b]),
+        );
+    }
+    for (i, (path, smear, begins)) in echoes.gathered().enumerate() {
+        play(Voice {
+            wave: trail.smeared[smear][i % ALIKE].clone(),
+            at: shot.at + begins,
+            into: head.ears(path.from, path.gains),
+        });
+    }
+}
+
 /// The bullet's shock as it sweeps past, and off the mirrors around the
 /// listener: each shows them another bullet, and stands in for another
 /// listener whom that shock reaches.
@@ -1165,20 +1262,6 @@ fn passing_bullet(
     head: &Head,
     play: &mut dyn FnMut(Voice),
 ) {
-    let round = shot.round;
-    let heard_at = |ear: Vec3| {
-        let to = sub(ear, shot.muzzle);
-        let ahead = dot(to, shot.aim);
-        let aside = (dot(to, to) - ahead * ahead).max(0.0).sqrt();
-        let crack = shockwave::crack(
-            shot.gun.cartridge,
-            round.velocity,
-            f64::from(ahead),
-            f64::from(aside),
-            f64::from(shot.range),
-        )?;
-        Some((crack, along(shot.muzzle, shot.aim, crack.made_at as f32)))
-    };
     let mut hear = |crack: Crack, from: Vec3, kept: [f32; 3]| {
         let air = air::transmission(crack.distance);
         play(Voice {
@@ -1187,7 +1270,7 @@ fn passing_bullet(
             into: head.ears(from, std::array::from_fn(|b| kept[b] * air[b])),
         });
     };
-    if let Some((crack, made)) = heard_at(listener.position) {
+    if let Some((crack, made)) = shock_at(shot, listener.position) {
         hear(crack, unit(sub(made, listener.position)), [1.0; 3]);
     }
     let view = &site.view;
@@ -1197,7 +1280,8 @@ fn passing_bullet(
         if ours <= 0.0 {
             continue;
         }
-        let Some((crack, made)) = heard_at(along(listener.position, mirror.normal, -2.0 * ours))
+        let Some((crack, made)) =
+            shock_at(shot, along(listener.position, mirror.normal, -2.0 * ours))
         else {
             continue;
         };
@@ -1827,7 +1911,8 @@ mod tests {
         let site = field();
         let heard = voices(&shot, &site, &Between::Nothing);
         let blast = heard[0].at;
-        let crack = heard.last().unwrap().at;
+        // By way of the ground everything takes longer.
+        let crack = heard.iter().map(|v| v.at).fold(f64::MAX, f64::min);
         // 100 m at 347 m/s is 288 ms; the bullet is there in about 120.
         assert!((blast - 0.288 * 48_000.0).abs() < 100.0, "{blast}");
         assert!(
@@ -1856,7 +1941,13 @@ mod tests {
             };
             let roof = at(ears / down);
             let is_roof = roof.point[0].abs().max(roof.point[1].abs()) < HALF;
-            (down > 0.02).then(|| if is_roof { roof } else { at((ears + HIGH) / down) })
+            (down > 0.02).then(|| {
+                if is_roof {
+                    roof
+                } else {
+                    at((ears + HIGH) / down)
+                }
+            })
         });
         let site = Site::new(Surroundings { hits });
         let round = round(Muzzle::Bare);
@@ -1893,6 +1984,30 @@ mod tests {
 
     /// Nobody behind the muzzle hears the shock itself, only what it leaves in
     /// the hall.
+    /// The shock itself only ever goes ahead.
+    #[test]
+    fn whoever_stands_behind_the_gun_hears_the_bullet_off_the_houses() {
+        let street = [Some(9.0), Some(13.0), None, None, None, None];
+        let heard = |material: Material| {
+            let site = Site::new(boxed([0.0; 3], street, material, Material::Asphalt));
+            let round = round(Muzzle::Suppressor);
+            let shot = shot(&round, [0.5, 2.0, 0.0], [0.0, 1.0, 0.0], false);
+            let mut voices = vec![];
+            scattered_shock(
+                &shot,
+                &listener(),
+                &site,
+                &WayIn::Free,
+                &Head::new(&listener()),
+                &mut |v| voices.push(v),
+            );
+            let loud = |v: &Voice| v.into.ears().map_or(0.0, |[left, _]| left.1[1].powi(2));
+            voices.iter().map(loud).sum::<f32>()
+        };
+        let (rough, smooth) = (heard(Material::Stone), heard(Material::Glass));
+        assert!(smooth > 0.0 && rough > 3.0 * smooth, "{rough} {smooth}");
+    }
+
     #[test]
     fn a_silenced_rifle_leaves_a_hall_ringing_with_its_bullet() {
         let round = round(Muzzle::Suppressor);
@@ -1934,8 +2049,8 @@ mod tests {
         let shot = shot(&round, [0.1, 0.8, -0.1], [0.0, 1.0, 0.0], true);
         let site = hall();
         let total: f32 = echoes(&shot, &listener(), &site, &WayIn::Free, false)
-            .iter()
-            .map(|(p, _)| p.gains[0].powi(2))
+            .gathered()
+            .map(|(p, ..)| p.gains[0].powi(2))
             .sum();
         assert!(total > 0.0 && total < 2.0, "{total}");
     }

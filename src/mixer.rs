@@ -251,7 +251,9 @@ impl From<Voice> for Playing {
         let ears = fitted(crossover, voice.into.ears().unwrap_or_default());
         match &mut voice.into {
             Destination::Ears(_) | Destination::Head { .. } => {}
-            Destination::Place(gains) | Destination::Beyond { gains, .. } => *gains = crossover.fit(*gains),
+            Destination::Place(gains) | Destination::Beyond { gains, .. } => {
+                *gains = crossover.fit(*gains)
+            }
         }
         Self {
             loud,
@@ -751,7 +753,8 @@ impl Beyond {
                 let late = was.ears[ear].0 + part * (late - was.ears[ear].0);
                 let at = (BLOCK + i) as f32 - late;
                 let (whole, between) = (at as usize, at.fract());
-                let alike = alike[whole] + between * (alike[(whole + 1).min(BLOCK + i)] - alike[whole]);
+                let alike =
+                    alike[whole] + between * (alike[(whole + 1).min(BLOCK + i)] - alike[whole]);
                 let x = both * alike + each * own;
                 frame[ear] += crossover.weigh(&mut self.bands[ear], x, gains);
             }
@@ -1200,7 +1203,10 @@ mod tests {
             mixer.enter_beyond(1, hall());
             mixer.play(Voice {
                 // As long as a blast.
-                wave: (0..200).map(|i| (i as f32 * 0.0314).sin()).collect::<Vec<_>>().into(),
+                wave: (0..200)
+                    .map(|i| (i as f32 * 0.0314).sin())
+                    .collect::<Vec<_>>()
+                    .into(),
                 at: 100.0,
                 into: Destination::Beyond {
                     place: 1,
@@ -1218,7 +1224,10 @@ mod tests {
         let late = ((0.0875 / 343.0) * (1.0 + std::f32::consts::FRAC_PI_2) * 48_000.0) as usize;
         let sideways = near(right);
         assert!(alike(&sideways, late) > 0.8, "{}", alike(&sideways, late));
-        let all_round = heard(Out { side: 0.0, wide: 1.0 });
+        let all_round = heard(Out {
+            side: 0.0,
+            wide: 1.0,
+        });
         assert!(alike(&all_round, 0).abs() < 0.2);
         let energy = |out: &[[f32; 2]]| out.iter().flatten().map(|x| x * x).sum::<f32>();
         let ratio = energy(&near(ahead)) / energy(&all_round);
@@ -1242,9 +1251,14 @@ mod tests {
             out.split_off(12_000)
         };
         let bathroom = rings([1.0, 1.0, 1.5, 1.5, 1.4, 1.6]);
-        for other in [[1.0, 1.0, 21.0, 21.0, 1.4, 1.6], [2.0, 2.0, 2.5, 2.5, 1.4, 1.6]] {
+        for other in [
+            [1.0, 1.0, 21.0, 21.0, 1.4, 1.6],
+            [2.0, 2.0, 2.5, 2.5, 1.4, 1.6],
+        ] {
             let other = rings(other);
-            let both: Vec<[f32; 2]> = (bathroom.iter().zip(&other)).map(|(a, b)| [a[0], b[0]]).collect();
+            let both: Vec<[f32; 2]> = (bathroom.iter().zip(&other))
+                .map(|(a, b)| [a[0], b[0]])
+                .collect();
             assert!(alike(&both, 0).abs() < 0.3, "{}", alike(&both, 0));
         }
     }

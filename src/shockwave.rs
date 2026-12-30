@@ -115,6 +115,11 @@ impl Crack {
     pub fn wave(&self) -> Vec<f32> {
         n_wave(self.peak, self.duration)
     }
+
+    /// Of the wave, Pa^2 s.
+    pub fn energy(&self) -> f64 {
+        self.peak * self.peak * self.duration / 3.0
+    }
 }
 
 #[cfg(test)]
