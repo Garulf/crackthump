@@ -203,16 +203,26 @@ impl Room {
         let nearest = around.hits().map(|h| h.distance).fold(f32::MAX, f32::min);
         let mut heard = Heard::new(nearest.clamp(0.3, 1.5));
         let mut rng = Rng::new(1);
+        // Up between walls without end a ray would spend all the bounces of many.
+        let unroofed = view.is_endless_above();
+        let longest = if unroofed {
+            KNOTS[KNOTS.len() - 1] * air::SOUND_SPEED as f32
+        } else {
+            f32::INFINITY
+        };
+        // What is noted is gone through for every shot.
+        let noted_most = if unroofed { 2 * HANDFUL } else { FOLLOWED };
         let (mut rays, mut bounces) = (0, 0);
         while bounces < ENOUGH_BOUNCES && rays < MOST_HANDFULS * HANDFUL {
             // From here on each batch sets out from other points and other ways: the
             // same few narrow ways would find the listener each time, or never.
-            let batch = rays.saturating_sub(FOLLOWED) / HANDFUL;
+            let alike = if unroofed { 0 } else { FOLLOWED };
+            let batch = rays.saturating_sub(alike) / HANDFUL;
             for ray in 0..HANDFUL {
                 let from = view.beside(ray + batch);
                 let way = evenly(ray, batch, &mut rng);
-                let noted = (rays < FOLLOWED).then_some(&mut spread);
-                bounces += follow(view, from, way, &mut heard, noted, &mut rng);
+                let noted = (rays < noted_most).then_some(&mut spread);
+                bounces += follow(view, from, way, &mut heard, noted, &mut rng, longest);
             }
             rays += HANDFUL;
         }
@@ -308,6 +318,13 @@ fn middle_of(patch: usize) -> Vec3 {
 }
 
 impl View {
+    /// Whether the walls go up forever, with neither a roof nor a gap in them.
+    fn is_endless_above(&self) -> bool {
+        self.planes.iter().enumerate().all(|(at, plane)| {
+            plane.normal[2] >= -0.1 && self.sky.iter().all(|reach| reach & (1 << at) != 0)
+        })
+    }
+
     /// The planes that are smooth enough to be a mirror, by their numbers.
     pub fn mirrors(&self) -> impl Iterator<Item = (usize, &Plane)> {
         /// Rougher than this is none.
@@ -503,6 +520,7 @@ fn follow(
     heard: &mut Heard,
     mut spread: Option<&mut Spread>,
     rng: &mut Rng,
+    longest: f32,
 ) -> usize {
     const FARTHEST: f32 = 1e4;
     let mut ray = Ray {
@@ -513,7 +531,7 @@ fn follow(
         energy: [1.0; 3],
     };
     let mut bounces = 0;
-    while bounces < MOST_BOUNCES {
+    while bounces < MOST_BOUNCES && ray.flown < longest {
         let next = view.next(ray.at, ray.way);
         let distance = next.map_or(FARTHEST, |(d, _)| d);
         if bounces >= 2 {

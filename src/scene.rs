@@ -182,6 +182,9 @@ struct Flight {
     aim: Vec3,
     /// From the gun to who hears it, s.
     off: f32,
+    /// Whether the blast comes before all else: the bullet goes away, and what
+    /// it leaves behind rings after the shot has been heard.
+    blast_first: bool,
     /// Of the way, by [`room::KNOTS`], what the place rings of as the rays have
     /// it, and how sure that is.
     seen: [Option<f32>; room::KNOTS.len()],
@@ -198,11 +201,14 @@ impl Flight {
         let long = (shot.range)
             .min(site.around.clear(shot.aim))
             .min(shockwave::falls_silent(shot.round.velocity) as f32);
+        let off = length(sub(shot.muzzle, heard_from)) / air::SOUND_SPEED as f32;
         let mut flight = Self {
             long,
             slowness: (1.0 / shot.round.velocity) as f32,
             aim: shot.aim,
-            off: length(sub(shot.muzzle, heard_from)) / air::SOUND_SPEED as f32,
+            off,
+            blast_first: off >= room::RINGS_AFTER
+                && dot(sub(shot.muzzle, heard_from), shot.aim) >= 0.0,
             seen: [None; room::KNOTS.len()],
             sure: ((long - SMALL) / (LONG - SMALL)).clamp(0.0, 1.0),
         };
@@ -243,8 +249,15 @@ impl Flight {
         let (Some(was), Some(will)) = (self.seen[before], self.seen[then]) else {
             return near;
         };
-        let gap = (room::KNOTS[then] - room::KNOTS[before]).max(1e-3);
-        let part = ((after - room::KNOTS[before]) / gap).min(1.0);
+        let sets_in = self.blast_first && was <= f32::EPSILON;
+        let start = if sets_in {
+            room::KNOTS[before].max(self.off)
+        } else {
+            room::KNOTS[before]
+        };
+        let gap = (room::KNOTS[then] - start).max(1e-3);
+        let part = ((after - start) / gap).clamp(0.0, 1.0);
+        let part = if sets_in { part * part } else { part };
         near + self.sure * (was + part * (will - was) - near)
     }
 }
@@ -318,7 +331,10 @@ fn ring_of_bullet<'a>(
     for (knot, wave) in room::KNOTS.into_iter().zip(&trail.thrown.spread) {
         let by_then = strength(knot, None);
         if knot > since && by_then > before {
-            let when = 0.5 * (since + knot);
+            // The shortest lines give back early what they are given: before the
+            // blast there must be nothing.
+            let sets_in = flight.blast_first && since == tail.rings();
+            let when = if sets_in { knot } else { 0.5 * (since + knot) };
             let part = (by_then - before).sqrt();
             let left = site.left_by(when).map(|left| part * left);
             hear(wave, tail.sent + when - tail.rings(), left, true);
