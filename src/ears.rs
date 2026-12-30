@@ -27,6 +27,8 @@ pub struct Ears {
     volume: f32,
     /// Of the world that is heard.
     pace: f32,
+    /// Frames until the level is taken again.
+    until: usize,
     ceiling: f32,
     /// Mean square over the ear's integration time, Pa^2.
     energy: f32,
@@ -58,6 +60,7 @@ impl Ears {
         Self {
             volume: 1.0,
             pace: 1.0,
+            until: 0,
             ceiling: Self::CEILING,
             energy: 0.0,
             level: quiet,
@@ -83,9 +86,9 @@ impl Ears {
         self.ceiling = Self::CEILING * volume.min(1.0);
     }
 
-    /// In slow motion a blast is longer, and so is all that follows its level:
-    /// it comes out as loud as ever, and a gain that moved within the wave
-    /// would bend it.
+    /// In slow motion a blast is longer, and so is the time that its peak holds the
+    /// gain down: one that moved within the wave would bend it. The ear itself is
+    /// no part of the world and adapts as fast as ever.
     pub fn set_pace(&mut self, pace: f32) {
         self.pace = pace;
         self.allowed.window = RAMP + 1 + (HOLD as f32 / pace).min((HOLD * SLOWEST) as f32) as usize;
@@ -103,18 +106,20 @@ impl Ears {
         /// Added so that in silence the energy does not shrink to where sums
         /// take the processor a hundred times as long, Pa^2.
         const NEXT_TO_NOTHING: f32 = 1e-20;
-        let forget = self.pace / (Self::INTEGRATION * RATE);
+        const FORGET: f32 = 1.0 / (Ears::INTEGRATION * RATE);
         let release = (self.pace / (Self::RELEASE * RATE)).exp();
-        let recover = self.pace * Self::RECOVERY_DB_PER_S * EVERY as f32 / RATE;
-        for (i, frame) in block.iter_mut().enumerate() {
-            self.energy += forget
+        const RECOVER: f32 = Ears::RECOVERY_DB_PER_S * EVERY as f32 / RATE;
+        for frame in block {
+            self.energy += FORGET
                 * (0.5 * (frame[0] * frame[0] + frame[1] * frame[1]) - self.energy)
                 + NEXT_TO_NOTHING;
-            if i % EVERY == 0 {
+            if self.until == 0 {
+                self.until = EVERY;
                 let now = 10.0 * (self.energy.max(1e-12) / 4e-10).log10();
-                self.level = now.max(self.level - recover).max(Self::LINEAR_BELOW_DB);
+                self.level = now.max(self.level - RECOVER).max(Self::LINEAR_BELOW_DB);
                 self.sense = Self::sense(self.level) * self.volume;
             }
+            self.until -= 1;
             self.late.push(*frame);
             let peak = self.late.peak(&self.between);
             let allowed = self
@@ -330,6 +335,41 @@ mod tests {
                 "{peak} at volume {volume}"
             );
         }
+    }
+
+    /// How a click comes out half a second after a shot, by the size of the blocks
+    /// and the pace of the world.
+    fn after_a_shot(block: usize, pace: f32) -> f32 {
+        let mut ears = Ears::new();
+        ears.set_pace(pace);
+        let (shot, click) = (blast(2000.0), blast(2.0));
+        let wave = |i: usize| match i {
+            0..2_000 => shot(i),
+            24_000.. => click(i - 24_000),
+            _ => 0.0,
+        };
+        let mut frames: Vec<[f32; 2]> = (0..26_000).map(|i| [wave(i); 2]).collect();
+        frames.chunks_mut(block).for_each(|block| ears.hear(block));
+        let late = &frames[24_000..];
+        20.0 * late
+            .iter()
+            .fold(0.0f32, |peak, f| peak.max(f[0].abs()))
+            .log10()
+    }
+
+    #[test]
+    fn the_ear_recovers_alike_in_blocks_of_any_size() {
+        let whole = after_a_shot(480, 1.0);
+        for block in [1, 7, 127, 133] {
+            let off = after_a_shot(block, 1.0) - whole;
+            assert!(off.abs() < 0.1, "{block} frames: {off} dB");
+        }
+    }
+
+    #[test]
+    fn the_ear_recovers_no_slower_in_slow_motion() {
+        let off = after_a_shot(480, 0.155) - after_a_shot(480, 1.0);
+        assert!(off.abs() < 0.5, "{off} dB");
     }
 
     /// A hall's tail must fall after the shot, never swell.
