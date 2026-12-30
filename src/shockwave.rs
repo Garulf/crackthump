@@ -42,19 +42,9 @@ pub fn crack(
     }
     /// Closer to the path than this a far-field shock says nothing, m.
     const NEAREST: f64 = 0.3;
-    let speed_at = |s: f64| velocity * (-SPEED_LOST_PER_M * s).exp();
-    let mut made_at = along;
-    let mut mach = 0.0;
-    for _ in 0..4 {
-        mach = speed_at(made_at.max(0.0)) / air::SOUND_SPEED;
-        if mach <= SLOWEST {
-            return None;
-        }
-        made_at = along - aside / (mach * mach - 1.0).sqrt();
-    }
-    if !(0.0..=range).contains(&made_at) {
-        return None;
-    }
+    let last = range.min(along).min(falls_silent(velocity));
+    let made_at = first_heard(velocity, along, aside, last)?;
+    let mach = velocity * (-SPEED_LOST_PER_M * made_at).exp() / air::SOUND_SPEED;
     let (peak, duration) = shock(cartridge, mach, aside.max(NEAREST));
     Some(Crack {
         made_at,
@@ -63,6 +53,47 @@ pub fn crack(
         peak,
         duration,
     })
+}
+
+/// From where between the muzzle and `last` a bullet's sound comes first of all to
+/// a point: what is made before and after that arrives later.
+fn first_heard(velocity: f64, along: f64, aside: f64, last: f64) -> Option<f64> {
+    const ROUNDS: usize = 20;
+    const NEAR: f64 = 1e-3;
+    // How much later a metre further on is heard, in metres of sound; it only
+    // grows. And how fast.
+    let later = |s: f64| {
+        let slowness = air::SOUND_SPEED / velocity * (SPEED_LOST_PER_M * s).exp();
+        let (ahead, away) = (along - s, aside.hypot(along - s).max(1e-9));
+        (
+            slowness - ahead / away,
+            SPEED_LOST_PER_M * slowness + aside * aside / away.powi(3),
+        )
+    };
+    let (mut before, mut after) = (0.0, last);
+    if !(last > 0.0 && later(before).0 <= 0.0 && later(after).0 >= 0.0) {
+        return None;
+    }
+    let mut at = (along - aside).clamp(before, after);
+    for _ in 0..ROUNDS {
+        let (off, grows) = later(at);
+        if off > 0.0 {
+            after = at;
+        } else {
+            before = at;
+        }
+        let next = at - off / grows;
+        let next = if next > before && next < after {
+            next
+        } else {
+            0.5 * (before + after)
+        };
+        if (next - at).abs() < NEAR {
+            return Some(next);
+        }
+        at = next;
+    }
+    Some(at)
 }
 
 /// How far a bullet flies before it is too slow for a shock, m.
@@ -135,6 +166,18 @@ mod tests {
         assert!((100.0..300.0).contains(&c.peak), "{c:?}");
         assert!((250e-6..320e-6).contains(&c.duration), "{c:?}");
         assert!(c.made_at < 100.0);
+    }
+
+    /// Too slow by the time it is abreast, it still was fast enough before.
+    #[test]
+    fn a_slow_bullet_cracks_ahead_of_where_it_falls_silent() {
+        let c = crack(&cartridge::NATO762, 375.0, 55.0, 5.0, 500.0).unwrap();
+        assert!((c.made_at - 36.8).abs() < 0.2, "{c:?}");
+        let arrives = c.made_after + c.distance / air::SOUND_SPEED;
+        assert!((arrives - 0.1545).abs() < 2e-4, "{arrives}");
+        assert!(crack(&cartridge::NATO762, 375.0, 55.0, 5.0, 30.0).is_none());
+        assert!(crack(&cartridge::NATO762, 375.0, 5.0, 40.0, 500.0).is_none());
+        assert!(crack(&cartridge::NATO762, 330.0, 55.0, 5.0, 500.0).is_none());
     }
 
     #[test]
