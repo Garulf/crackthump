@@ -85,6 +85,7 @@ fn main() -> std::io::Result<()> {
         position: [0.0; 3],
         right: [1.0, 0.0, 0.0],
         ahead: [0.0, 1.0, 0.0],
+        pace: 1.0,
     };
     let shot = Shot {
         gun: rifle,
