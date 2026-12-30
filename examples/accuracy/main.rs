@@ -104,6 +104,7 @@ const PARTS: &[(&str, Work)] = &[
     ("edges", edges),
     ("walls", walls),
     ("rooms", rooms),
+    ("bullets in rooms", bullets_in_rooms),
     ("town", through_a_town),
     ("doors", out_of_a_door),
     ("doors, coming in", in_by_a_door),
@@ -942,22 +943,50 @@ fn halls() -> [(Hall, Vec3); 7] {
 /// The place's share of the sound: energy per band against the direct
 /// sound's, in windows after it, and how long it takes to die away.
 fn rooms() -> Part {
+    in_halls(
+        Muzzle::Bare,
+        0.0,
+        "What a place adds to the direct sound, dB against it",
+        "exact: 400,000 rays traced through the same place\n  given: what a blast loses by its own strength, which rays do not",
+    )
+}
+
+/// With a silencer most of what rings in a place is the bullet's.
+fn bullets_in_rooms() -> Part {
+    in_halls(
+        Muzzle::Suppressor,
+        300.0,
+        "What a place adds to a silenced shot, its bullet included, dB against it",
+        "exact: 400,000 rays traced from the gun and as many from along the bullet's way\n  given: the shock itself, checked above, and what a blast loses by its own strength",
+    )
+}
+
+fn in_halls(muzzle: Muzzle, range: f32, heading: &'static str, source: &'static str) -> Part {
     let gun = *gun(REMINGTON_308).unwrap();
     let tuned = calibrate(gun.cartridge);
     let mut rng = Rng::new(5);
     // Rough walls smear every round differently.
     let rounds: [Round; 6] =
-        std::array::from_fn(|_| Round::bake(&gun, Muzzle::Bare, tuned, true, &mut rng));
-    let lean = Directivity::new(Muzzle::Bare);
+        std::array::from_fn(|_| Round::bake(&gun, muzzle, tuned, true, &mut rng));
+    let lean = Directivity::new(muzzle);
+    let flight = (range > 0.0).then(|| flight(&gun, muzzle));
     let mut checks = vec![];
     let heard: Vec<_> = std::thread::scope(|scope| {
         let running = halls().map(|(hall, at)| {
             let (gun, rounds, lean) = (&gun, &rounds, &lean);
             scope.spawn(move || {
-                let traced = exact::traced(&hall, at, AIM, lean);
+                let mut traced = exact::traced(&hall, at, AIM, lean);
+                if let Some((velocity, share)) = flight {
+                    let bullet = exact::traced_bullet(&hall, at, AIM, velocity, share);
+                    for (sum, bullet) in traced.iter_mut().zip(bullet) {
+                        *sum = std::array::from_fn(|b| sum[b] + bullet[b]);
+                    }
+                }
                 let around = boxed([0.0; 3], hall.walls, hall.material, hall.floor);
                 let site = Site::new(around);
-                let shots = rounds.each_ref().map(|round| played(&site, at, gun, round));
+                let shots = rounds
+                    .each_ref()
+                    .map(|round| played(&site, at, gun, round, range));
                 let bins = shots.iter().map(Vec::len).min().unwrap_or(0);
                 let mean = |i: usize, b: usize| {
                     shots.iter().map(|s| s[i][b]).sum::<f64>() / shots.len() as f64
@@ -976,7 +1005,7 @@ fn rooms() -> Part {
     for (hall, at, ours, traced) in heard {
         let ahead = lean.towards(-at[1] / exact::metres(at) as f32);
         let direct = (f64::from(ahead) / exact::metres(at)).powi(2);
-        let worn = worn(&gun, Muzzle::Bare, exact::metres(at)).map(|db| 10f64.powf(db / 10.0));
+        let worn = worn(&gun, muzzle, exact::metres(at)).map(|db| 10f64.powf(db / 10.0));
         let start = (exact::metres(at) / air::SOUND_SPEED / BIN) as usize;
         let reference: Vec<[f64; 3]> = traced[start..]
             .iter()
@@ -1009,11 +1038,36 @@ fn rooms() -> Part {
         }
     }
     Part {
-        heading: "What a place adds to the direct sound, dB against it",
-        source: "exact: 400,000 rays traced through the same place\n  given: what a blast loses by its own strength, which rays do not"
-            .into(),
+        heading,
+        source: source.into(),
         checks,
     }
+}
+
+/// How fast the bullet is, and what a metre of its flight puts into a place
+/// against the blast.
+fn flight(gun: &Gun, muzzle: Muzzle) -> (f64, [f64; 3]) {
+    const ASIDE: f64 = 4.0;
+    let mut rng = Rng::new(1);
+    let fired = blast::fire(gun, muzzle, calibrate(gun.cartridge), true, &mut rng);
+    let crack = shockwave::crack(gun.cartridge, fired.velocity, ASIDE, ASIDE, 500.0).unwrap();
+    // Through a cylinder round a metre of the way, against through a ball.
+    let outwards = (1.0 - (air::SOUND_SPEED / fired.velocity).powi(2)).sqrt();
+    let counts = 2.0 * ASIDE * outwards / 4.0;
+    let energy = |wave: &[f32]| -> [f64; 3] {
+        let frames: Vec<[f32; 2]> = (wave.chunks(2))
+            .map(|pair| [pair.iter().sum::<f32>() / 2.0; 2])
+            .chain([[0.0; 2]; 4800])
+            .collect();
+        let bands = in_bands(&frames);
+        std::array::from_fn(|b| bands.iter().map(|e| e[b]).sum())
+    };
+    let bullet = energy(&crack.wave());
+    let blast = energy(&blast::travel(&fired.wave, 1.0, 16.0));
+    (
+        fired.velocity,
+        std::array::from_fn(|b| counts * bullet[b] / blast[b]),
+    )
 }
 
 /// What comes back to a shooter on their way along a street, step by step: how
@@ -1041,7 +1095,9 @@ fn through_a_town() -> Part {
     };
     let step = |ear: &Vec3| -> [[[f64; 2]; 3]; 3] {
         let site = Site::new(town.around(*ear));
-        let ours = rounds.each_ref().map(|r| played(&site, MUZZLE, &gun, r));
+        let ours = rounds
+            .each_ref()
+            .map(|r| played(&site, MUZZLE, &gun, r, 0.0));
         let traced = town.traced(*ear, MUZZLE, AIM, &lean);
         let start = (metres / air::SOUND_SPEED / BIN) as usize;
         std::array::from_fn(|b| {
@@ -1396,7 +1452,7 @@ fn heard_inside(
             round,
             muzzle,
             aim,
-            range: 300.0,
+            range: 0.0,
             own: false,
             at: 0.0,
             around: None,
@@ -1426,7 +1482,7 @@ fn averaged(rounds: &[&Round], heard: impl Fn(&Round, u64) -> Vec<[f64; 3]>) -> 
             round,
             muzzle: [0.0, YARDSTICK, 0.0],
             aim: AIM,
-            range: 300.0,
+            range: 0.0,
             own: false,
             at: 0.0,
             around: None,
@@ -1501,7 +1557,7 @@ fn heard_outside(
                 round,
                 muzzle,
                 aim: AIM,
-                range: 300.0,
+                range: 0.0,
                 own: false,
                 at: 0.0,
                 around: Some(Beyond {
@@ -1565,13 +1621,14 @@ fn listener() -> Listener {
 }
 
 /// Energy per band and bin after the direct sound, which counts 1.
-fn played(site: &Site, at: Vec3, gun: &Gun, round: &Round) -> Vec<[f64; 3]> {
+/// The bullet flies for `range` metres.
+fn played(site: &Site, at: Vec3, gun: &Gun, round: &Round, range: f32) -> Vec<[f64; 3]> {
     let shot = Shot {
         gun,
         round,
         muzzle: at,
         aim: AIM,
-        range: 300.0,
+        range,
         own: false,
         at: 0.0,
         around: None,

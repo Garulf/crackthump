@@ -106,7 +106,17 @@ pub fn traced(hall: &Hall, gun: Vec3, aim: Vec3, lean: &Directivity) -> Vec<[f64
     for _ in 0..RAYS {
         let way = anywhere(&mut rng);
         let energy = 4.0 * std::f32::consts::PI * lean.towards(dot(way, aim)).powi(2) / RAYS as f32;
-        follow(hall, None, gun, way, energy, EAR, &mut heard, &mut rng);
+        follow(
+            hall,
+            None,
+            gun,
+            way,
+            [energy; 3],
+            0.0,
+            EAR,
+            &mut heard,
+            &mut rng,
+        );
     }
     heard
 }
@@ -138,7 +148,48 @@ pub fn traced_in(
             Some(door),
             gun,
             way,
+            [energy; 3],
+            0.0,
+            EAR,
+            &mut heard,
+            &mut rng,
+        );
+    }
+    heard
+}
+
+/// The same for the shock that a bullet drags along from the gun to the wall
+/// it hits: it goes out at right angles to the shock's cone all the way. A
+/// metre of it has `share` of the energy that is a unit at 1 m.
+pub fn traced_bullet(
+    hall: &Hall,
+    gun: Vec3,
+    aim: Vec3,
+    velocity: f64,
+    share: [f64; 3],
+) -> Vec<[f64; 3]> {
+    const RAYS: usize = 400_000;
+    const EAR: f32 = 0.4;
+    const FARTHEST: f32 = 300.0;
+    let flies = next_wall(&hall.walls, gun, aim).map_or(FARTHEST, |(metres, _)| metres);
+    let slowness = (air::SOUND_SPEED / velocity) as f32;
+    let mut rng = Rng::new(80);
+    let mut heard = vec![[0.0f64; 3]; BINS];
+    let energy = share.map(|share| 4.0 * std::f32::consts::PI * share as f32 * flies / RAYS as f32);
+    for _ in 0..RAYS {
+        let flown = flies * rng.unit();
+        let any = anywhere(&mut rng);
+        let aside = unit(along(any, aim, -dot(any, aim)));
+        let outwards = (1.0 - slowness * slowness).sqrt();
+        let way = along(aim.map(|x| x * slowness), aside, outwards);
+        let from = along(gun, aim, 0.9999 * flown);
+        follow(
+            hall,
+            None,
+            from,
+            way,
             energy,
+            flown * slowness,
             EAR,
             &mut heard,
             &mut rng,
@@ -148,14 +199,19 @@ pub fn traced_in(
 }
 
 /// Notes what a ray brings a listener at the origin with ears `ear` metres round,
-/// from the door on when it comes in by one, until it is lost.
+/// from the door on when it comes in by one, until it is lost. It sets out as late
+/// as if it had `gone` so far, m.
+///
+/// Few rays that a far wall scatters would find the ears by themselves: from
+/// there the share that goes to them is counted instead.
 #[allow(clippy::too_many_arguments)]
 fn follow(
     hall: &Hall,
     door: Option<&Door>,
     mut at: Vec3,
     mut way: Vec3,
-    energy: f32,
+    mut energy: [f32; 3],
+    mut gone: f32,
     ear: f32,
     heard: &mut [[f64; 3]],
     rng: &mut Rng,
@@ -164,12 +220,11 @@ fn follow(
     let sound = air::SOUND_SPEED as f32;
     let volume = 4.0 / 3.0 * std::f32::consts::PI * ear.powi(3);
     let air_loss = air::BANDS_HZ.map(|f| air::absorption_db_per_m(f) as f32 / 4.343);
-    let mut energy = [energy; 3];
-    let mut gone = 0.0f32;
+    let mut is_counted = false;
     while let Some((distance, wall)) = next_wall(&hall.walls, at, way) {
         let nearest = -dot(at, way);
         let past = length(along(at, way, nearest));
-        if past < ear && nearest > -ear && nearest < distance + ear {
+        if !is_counted && past < ear && nearest > -ear && nearest < distance + ear {
             let half = (ear * ear - past * past).sqrt();
             let chord = (nearest + half).min(distance) - (nearest - half).max(0.0);
             let bin = (f64::from((gone + nearest.max(0.0)) / sound) / BIN) as usize;
@@ -193,7 +248,19 @@ fn follow(
             return;
         }
         at = along(at, way, distance * 0.9999);
-        bounce(hall, wall, &mut way, &mut energy, rng);
+        let scattered_off = bounce(hall, wall, &mut way, &mut energy, rng);
+        is_counted = scattered_off.is_some();
+        if let Some(normal) = scattered_off {
+            let far = length(at).max(ear);
+            let share = dot(normal, unit(at.map(|x| -x))).max(0.0) / std::f32::consts::PI;
+            let whole = gone + far;
+            if let Some(bin) = heard.get_mut((f64::from(whole / sound) / BIN) as usize) {
+                for (b, sum) in bin.iter_mut().enumerate() {
+                    let air = (-air_loss[b] * whole).exp();
+                    *sum += f64::from(energy[b] * air * share / (far * far));
+                }
+            }
+        }
     }
 }
 
@@ -264,8 +331,15 @@ pub fn traced_out(
     heard
 }
 
-/// Turns a ray round at a wall and takes what the wall keeps.
-fn bounce(hall: &Hall, wall: usize, way: &mut Vec3, energy: &mut [f32; 3], rng: &mut Rng) {
+/// Turns a ray round at a wall and takes what the wall keeps. When the wall
+/// scatters it, the wall's own direction comes back.
+fn bounce(
+    hall: &Hall,
+    wall: usize,
+    way: &mut Vec3,
+    energy: &mut [f32; 3],
+    rng: &mut Rng,
+) -> Option<Vec3> {
     let material = if wall == 5 { hall.floor } else { hall.material };
     let surface = material.surface();
     for (e, kept) in energy.iter_mut().zip(surface.kept()) {
@@ -276,8 +350,10 @@ fn bounce(hall: &Hall, wall: usize, way: &mut Vec3, energy: &mut [f32; 3], rng: 
         let mut normal = [0.0; 3];
         normal[axis] = -out;
         *way = unit(along(anywhere(rng), normal, 1.0));
+        Some(normal)
     } else {
         way[axis] = -way[axis];
+        None
     }
 }
 

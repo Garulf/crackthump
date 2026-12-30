@@ -59,7 +59,7 @@ pub struct Room {
 pub struct Spread([Vec<Bit>; KNOTS.len()]);
 
 /// Seconds after the shot.
-const KNOTS: [f32; 8] = [0.03, 0.06, 0.1, 0.16, 0.25, 0.4, 0.6, 0.9];
+pub const KNOTS: [f32; 8] = [0.03, 0.06, 0.1, 0.16, 0.25, 0.4, 0.6, 0.9];
 
 /// A ray's share of the sound: where it is, level, from the listener, and which
 /// way it goes there.
@@ -90,6 +90,58 @@ impl Spread {
         let between = (after - KNOTS[next - 1]) / (KNOTS[next] - KNOTS[next - 1]);
         let (before, then) = (part(next - 1), part(next));
         Some((before + between * (then - before), sure))
+    }
+
+    /// Which length of a line, `long` metres on from `start`, a place rings of for
+    /// the listener by each knot, against by a shot beside them: a sound that is
+    /// `slowness` seconds a metre later the further on, and sets out each way with
+    /// the energy that `lean` tells. `None` where no ray came by the listener.
+    pub fn along_a_line(
+        &self,
+        start: Vec3,
+        way: Vec3,
+        long: f32,
+        slowness: f32,
+        lean: impl Fn(Vec3) -> f32,
+    ) -> [Option<f32>; KNOTS.len()] {
+        /// The strip looked at is this wide to both sides, as is the ring round
+        /// the listener, m.
+        const WITHIN: f32 = 4.0;
+        let level = way[0].hypot(way[1]).max(0.1);
+        let mut line = [0.0f32; KNOTS.len()];
+        for (k, bits) in self.0.iter().enumerate() {
+            let before = if k == 0 { 0.0 } else { KNOTS[k - 1] };
+            let next = KNOTS.get(k + 1).copied().unwrap_or(f32::INFINITY);
+            for bit in bits {
+                let (x, y) = (bit.at[0] - start[0], bit.at[1] - start[1]);
+                let on = (x * way[0] + y * way[1]) / (level * level);
+                let off = (x * way[1] - y * way[0]) / level;
+                if off.abs() > WITHIN || !(0.0..long).contains(&on) {
+                    continue;
+                }
+                let energy = bit.energy * lean(bit.way.map(|x| -x));
+                for (line, knot) in line.iter_mut().zip(KNOTS).skip(k) {
+                    let when = knot - on * slowness;
+                    if when >= next {
+                        break;
+                    }
+                    let near = if when > KNOTS[k] {
+                        (next - when) / (next - KNOTS[k])
+                    } else {
+                        ((when - before) / (KNOTS[k] - before)).max(0.0)
+                    };
+                    *line += energy * near.min(1.0);
+                }
+            }
+        }
+        std::array::from_fn(|k| {
+            let here: f32 = (self.0[k].iter())
+                .filter(|bit| bit.at[0].hypot(bit.at[1]) < WITHIN)
+                .map(|bit| bit.energy)
+                .sum();
+            let round = std::f32::consts::PI * WITHIN * WITHIN;
+            (here > 0.0).then(|| line[k] / (2.0 * WITHIN) / level * round / here)
+        })
     }
 
     fn part(&self, knot: usize, there: Vec3, within: f32, lean: impl Fn(Vec3) -> f32) -> f32 {
@@ -198,6 +250,11 @@ pub struct Plane {
 }
 
 impl Plane {
+    /// What it sends back as a mirror would, energy.
+    pub fn mirrored(&self) -> [f32; 3] {
+        self.kept.map(|kept| kept * (1.0 - self.scatter))
+    }
+
     fn distance_towards(&self, way: Vec3) -> f32 {
         let leaning = dot(way, self.normal);
         if leaning < 0.0 {
@@ -248,6 +305,13 @@ fn middle_of(patch: usize) -> Vec3 {
 }
 
 impl View {
+    /// The planes that are smooth enough to be a mirror, by their numbers.
+    pub fn mirrors(&self) -> impl Iterator<Item = (usize, &Plane)> {
+        /// Rougher than this is none.
+        const ROUGH: f32 = 0.7;
+        (self.planes.iter().enumerate()).filter(|(_, plane)| plane.scatter <= ROUGH)
+    }
+
     pub fn of(around: &Surroundings) -> Self {
         let middle = around.middle().unwrap_or_default();
         let mut planes = vec![];

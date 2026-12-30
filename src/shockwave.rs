@@ -13,6 +13,8 @@ const SPEED_LOST_PER_M: f64 = 0.0011;
 /// Whitham's integral over M855, M80, M33 and 115 grain 9 mm bullets gives
 /// 0.58 to 0.60.
 const SHAPE: f64 = 0.585;
+/// Slower than this against sound a bullet has no shock worth the name.
+const SLOWEST: f64 = 1.02;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Crack {
@@ -45,7 +47,7 @@ pub fn crack(
     let mut mach = 0.0;
     for _ in 0..4 {
         mach = speed_at(made_at.max(0.0)) / air::SOUND_SPEED;
-        if mach <= 1.02 {
+        if mach <= SLOWEST {
             return None;
         }
         made_at = along - aside / (mach * mach - 1.0).sqrt();
@@ -53,33 +55,65 @@ pub fn crack(
     if !(0.0..=range).contains(&made_at) {
         return None;
     }
-    let cone = mach * mach - 1.0;
-    let (d, l) = (cartridge.bore, cartridge.bullet_length);
-    let far = aside.max(NEAREST);
+    let (peak, duration) = shock(cartridge, mach, aside.max(NEAREST));
     Some(Crack {
         made_at,
         made_after: ((SPEED_LOST_PER_M * made_at).exp() - 1.0) / (SPEED_LOST_PER_M * velocity),
         distance: aside.hypot(along - made_at),
-        peak: 1.075 * SHAPE * air::PRESSURE_PA * cone.powf(0.125) * d
-            / (far.powf(0.75) * l.powf(0.25)),
-        duration: 3.684 * SHAPE * mach * far.powf(0.25) * d
-            / (air::SOUND_SPEED * cone.powf(0.375) * l.powf(0.25)),
+        peak,
+        duration,
     })
 }
 
+/// How far a bullet flies before it is too slow for a shock, m.
+pub fn falls_silent(velocity: f64) -> f64 {
+    ((velocity / (SLOWEST * air::SOUND_SPEED)).ln() / SPEED_LOST_PER_M).max(0.0)
+}
+
+/// What a metre of a bullet's flight leaves in the air: a wave, and what its
+/// energy counts for against that of a blast alike all round at a metre.
+pub fn left_behind(cartridge: &Cartridge, velocity: f64) -> Option<(Vec<f32>, f64)> {
+    /// Far enough out for the far-field shock, near enough for all its treble,
+    /// m.
+    const ASIDE: f64 = 4.0;
+    if cartridge.bullet_length == 0.0 || falls_silent(velocity) == 0.0 {
+        return None;
+    }
+    let mach = velocity / air::SOUND_SPEED;
+    let (peak, duration) = shock(cartridge, mach, ASIDE);
+    let outwards = (1.0 - mach.powi(-2)).sqrt();
+    Some((n_wave(peak, duration), 0.5 * ASIDE * outwards))
+}
+
+/// The far-field shock's peak in pascals and length in seconds, `aside` metres
+/// from the path.
+fn shock(cartridge: &Cartridge, mach: f64, aside: f64) -> (f64, f64) {
+    let cone = mach * mach - 1.0;
+    let (d, l) = (cartridge.bore, cartridge.bullet_length);
+    (
+        1.075 * SHAPE * air::PRESSURE_PA * cone.powf(0.125) * d / (aside.powf(0.75) * l.powf(0.25)),
+        3.684 * SHAPE * mach * aside.powf(0.25) * d
+            / (air::SOUND_SPEED * cone.powf(0.375) * l.powf(0.25)),
+    )
+}
+
+/// The N wave, averaged over each sample so the shocks don't alias.
+fn n_wave(peak: f64, duration: f64) -> Vec<f32> {
+    const LEAD: f64 = 1.0;
+    let length = duration * RATE;
+    // The integral of the wave up to `t` samples after its front.
+    let area = |t: f64| {
+        let t = t.clamp(0.0, length);
+        peak * (t - t * t / length)
+    };
+    (0..(length + 2.0 * LEAD).ceil() as usize + 1)
+        .map(|i| (area(i as f64 + 1.0 - LEAD) - area(i as f64 - LEAD)) as f32)
+        .collect()
+}
+
 impl Crack {
-    /// The N wave, averaged over each sample so the shocks don't alias.
     pub fn wave(&self) -> Vec<f32> {
-        const LEAD: f64 = 1.0;
-        let length = self.duration * RATE;
-        // The integral of the wave up to `t` samples after its front.
-        let area = |t: f64| {
-            let t = t.clamp(0.0, length);
-            self.peak * (t - t * t / length)
-        };
-        (0..(length + 2.0 * LEAD).ceil() as usize + 1)
-            .map(|i| (area(i as f64 + 1.0 - LEAD) - area(i as f64 - LEAD)) as f32)
-            .collect()
+        n_wave(self.peak, self.duration)
     }
 }
 
@@ -111,6 +145,24 @@ mod tests {
         let c = crack(&cartridge::LUGER9, 375.0, 0.5, 0.1, 500.0).unwrap();
         assert!((c.made_at - 0.255).abs() < 0.01, "{c:?}");
         assert!((c.distance - 0.264).abs() < 0.01, "{c:?}");
+    }
+
+    /// The shock takes its energy from the bullet: a part of what drag costs it.
+    #[test]
+    fn a_bullet_leaves_no_more_behind_than_it_loses() {
+        for (cartridge, velocity) in [
+            (&cartridge::NATO556, 880.0),
+            (&cartridge::NATO762, 838.0),
+            (&cartridge::LUGER9, 375.0),
+        ] {
+            let (wave, counts) = left_behind(cartridge, velocity).unwrap();
+            let squares: f64 = wave.iter().map(|p| f64::from(*p).powi(2)).sum();
+            let through = squares / RATE / (air::DENSITY * air::SOUND_SPEED);
+            let left = 4.0 * std::f64::consts::PI * counts * through;
+            let lost = SPEED_LOST_PER_M * cartridge.bullet_mass * velocity * velocity;
+            assert!((0.05..0.9).contains(&(left / lost)), "{left} J of {lost} J");
+        }
+        assert!(left_behind(&cartridge::ACP45, 259.0).is_none());
     }
 
     #[test]

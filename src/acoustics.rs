@@ -151,6 +151,14 @@ impl Surroundings {
         self.hits.iter().flatten()
     }
 
+    /// How far it is clear to go `way`, by the ray that went most nearly there, m.
+    pub fn clear(&self, way: Vec3) -> f32 {
+        let nearest = (0..RAYS)
+            .max_by(|a, b| dot(direction(*a), way).total_cmp(&dot(direction(*b), way)))
+            .and_then(|i| self.hits[i]);
+        nearest.map_or(REACH, |hit| hit.distance)
+    }
+
     /// Those that stand for equal shares of all directions.
     pub fn even_hits(&self) -> impl Iterator<Item = &Hit> {
         self.hits[..DIRECTIONS].iter().flatten()
