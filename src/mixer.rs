@@ -471,7 +471,7 @@ impl Mixer {
             self.discard(Spent::Wave(playing.voice.wave));
         }
         self.places.iter_mut().for_each(Place::hush);
-        self.beyond.iter_mut().for_each(|b| b.place.hush());
+        self.beyond.iter_mut().for_each(Beyond::hush);
         self.pace.forget();
         if let Some(ears) = &mut self.ears {
             ears.forget();
@@ -759,6 +759,12 @@ impl Beyond {
             bands: [Bands::default(); 2],
             alike: [0.0; BLOCK],
         }
+    }
+
+    fn hush(&mut self) {
+        self.place.hush();
+        self.bands = [Bands::default(); 2];
+        self.alike = [0.0; BLOCK];
     }
 
     fn turn(&mut self, pace: f32, right: Option<Vec3>, crossover: &Crossover) {
@@ -1390,6 +1396,21 @@ mod tests {
         assert!(mixer.is_silent());
         mixer.render(&mut out);
         assert!(out.iter().flatten().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn a_hushed_place_starts_afresh() {
+        let mut mixer = Mixer::microphone();
+        mixer.enter_beyond(1, hall());
+        mixer.play(a_shot_next_door(1, EAST));
+        let mut out = vec![[0.0f32; 2]; 9_600];
+        mixer.render(&mut out);
+        mixer.hush();
+        let mut late = a_shot_next_door(1, EAST);
+        late.at = mixer.now() as f64 + 10.0;
+        mixer.play(late);
+        mixer.render(&mut out[..256]);
+        assert!(out[..256].iter().flatten().all(|x| *x == 0.0));
     }
 
     #[test]
