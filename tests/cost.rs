@@ -112,7 +112,7 @@ fn a_firefight() {
 fn twenty_rifles_at_once() {
     const ROOMS: u32 = 8;
     const BLOCKS: usize = 200;
-    let gun = gun(0x298D_4E30).unwrap();
+    let gun = gun("Colt M4A1").unwrap();
     let mut rng = Rng::new(1);
     let tuned = calibrate(gun.cartridge);
     let rounds: Vec<Round> = (0..4)
