@@ -101,16 +101,26 @@ pub struct Hall {
 pub const BIN: f64 = 2e-3;
 const BINS: usize = 1500;
 
+/// How many rays it takes and how large an ear, m: from far off few come by, and
+/// in a street open to the sky the odd one that does would be all there is.
+fn enough_for(gun: Vec3) -> (usize, f32) {
+    const FAR: f64 = 30.0;
+    if metres(gun) < FAR {
+        (400_000, 0.4)
+    } else {
+        (1_600_000, 0.8)
+    }
+}
+
 /// Energy per band and bin of [`BIN`] seconds after the shot, for a shot that
 /// brings a unit of energy at 1 m.
 pub fn traced(hall: &Hall, gun: Vec3, aim: Vec3, lean: &Directivity) -> Vec<[f64; 3]> {
-    const RAYS: usize = 400_000;
-    const EAR: f32 = 0.4;
+    let (rays, ear) = enough_for(gun);
     let mut rng = Rng::new(77);
     let mut heard = vec![[0.0f64; 3]; BINS];
-    for _ in 0..RAYS {
+    for _ in 0..rays {
         let way = anywhere(&mut rng);
-        let energy = 4.0 * std::f32::consts::PI * lean.towards(dot(way, aim)).powi(2) / RAYS as f32;
+        let energy = 4.0 * std::f32::consts::PI * lean.towards(dot(way, aim)).powi(2) / rays as f32;
         follow(
             hall,
             None,
@@ -118,7 +128,7 @@ pub fn traced(hall: &Hall, gun: Vec3, aim: Vec3, lean: &Directivity) -> Vec<[f64
             way,
             [energy; 3],
             0.0,
-            EAR,
+            ear,
             &mut heard,
             &mut rng,
         );
@@ -173,15 +183,14 @@ pub fn traced_bullet(
     velocity: f64,
     share: [f64; 3],
 ) -> Vec<[f64; 3]> {
-    const RAYS: usize = 400_000;
-    const EAR: f32 = 0.4;
+    let (rays, ear) = enough_for(gun);
     const FARTHEST: f32 = 300.0;
     let flies = next_wall(&hall.walls, gun, aim).map_or(FARTHEST, |(metres, _)| metres);
     let slowness = (air::SOUND_SPEED / velocity) as f32;
     let mut rng = Rng::new(80);
     let mut heard = vec![[0.0f64; 3]; BINS];
-    let energy = share.map(|share| 4.0 * std::f32::consts::PI * share as f32 * flies / RAYS as f32);
-    for _ in 0..RAYS {
+    let energy = share.map(|share| 4.0 * std::f32::consts::PI * share as f32 * flies / rays as f32);
+    for _ in 0..rays {
         let flown = flies * rng.unit();
         let any = anywhere(&mut rng);
         let aside = unit(along(any, aim, -dot(any, aim)));
@@ -195,7 +204,7 @@ pub fn traced_bullet(
             way,
             energy,
             flown * slowness,
-            EAR,
+            ear,
             &mut heard,
             &mut rng,
         );

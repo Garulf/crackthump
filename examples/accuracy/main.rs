@@ -1012,7 +1012,7 @@ fn rooms() -> Part {
         Muzzle::Bare,
         0.0,
         "What a place adds to the direct sound, dB against it",
-        "exact: 400,000 rays traced through the same place\n  given: what a blast loses by its own strength, which rays do not",
+        "exact: 400,000 rays traced through the same place, from far off four times as many\n  given: what a blast loses by its own strength, which rays do not",
     )
 }
 
@@ -1022,7 +1022,7 @@ fn bullets_in_rooms() -> Part {
         Muzzle::Suppressor,
         300.0,
         "What a place adds to a silenced shot, its bullet included, dB against it",
-        "exact: 400,000 rays traced from the gun and as many from along the bullet's way\n  given: the shock itself, checked above, and what a blast loses by its own strength",
+        "exact: 400,000 rays traced from the gun and as many from along the bullet's way, from far off four times as many\n  given: the shock itself, checked above, and what a blast loses by its own strength",
     )
 }
 
