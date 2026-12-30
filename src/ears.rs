@@ -38,6 +38,8 @@ pub struct Ears {
     /// The least it has heard since, dB, and for how many frames it has not been less.
     least: f32,
     since: usize,
+    /// Whether it still hears that die away.
+    dies: bool,
     /// Output per pascal at that.
     sense: f32,
     late: Late,
@@ -69,7 +71,8 @@ impl Ears {
             energy: 0.0,
             level: quiet,
             least: quiet,
-            since: usize::MAX,
+            since: 0,
+            dies: false,
             sense: Self::sense(quiet),
             late: Late::new(),
             between: std::array::from_fn(|i| interpolator((i + 1) as f64 / (BETWEEN + 1) as f64)),
@@ -88,6 +91,9 @@ impl Ears {
 
     /// Louder than 1 brings up what is quiet, never the peaks.
     pub fn set_volume(&mut self, volume: f32) {
+        /// From nothing at all the gain could not rise again.
+        const NOTHING: f32 = 1e-5;
+        let volume = volume.max(NOTHING);
         self.volume = volume;
         self.ceiling = Self::CEILING * volume.min(1.0);
     }
@@ -107,20 +113,28 @@ impl Ears {
             / (20e-6 * 10f32.powf(db / 20.0))
     }
 
-    /// Whether what was loud is heard to die away, `now` dB and `frames` after the
-    /// last time: it falls and falls. To an ear that recovers meanwhile it would do
-    /// so more slowly than the place has it.
+    /// Whether what was loud is still heard to die away, `now` dB and `frames` after
+    /// the last time: it falls and falls. To an ear that recovers meanwhile it would
+    /// do so more slowly than the place has it. Once something else is heard that is
+    /// over.
     fn is_dying_away(&mut self, now: f32, frames: usize) -> bool {
         /// What is further below the loudest is no more of it, dB.
         const HEARD: f32 = 45.0;
-        /// A ringing swings: it is less than ever once in so long, s of the world.
+        /// A ringing swings by less than this, dB, and is less than ever once in so
+        /// long, s of the world.
+        const SWINGS_BY: f32 = 8.0;
         const SWINGS: f32 = 0.15;
         self.since = self.since.saturating_add(frames);
+        if now >= self.level {
+            self.dies = true;
+        }
         if now < self.least || now >= self.level {
             self.least = now;
             self.since = 0;
         }
-        now > self.level - HEARD && (self.since as f32) < SWINGS * RATE / self.pace
+        self.dies &=
+            now < self.least + SWINGS_BY && (self.since as f32) < SWINGS * RATE / self.pace;
+        self.dies && now > self.level - HEARD
     }
 
     pub fn hear(&mut self, block: &mut [[f32; 2]]) {
@@ -366,6 +380,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_volume_of_nothing_can_be_turned_up_again() {
+        let mut ears = Ears::new();
+        let shot = |ears: &mut Ears| {
+            let out = heard(ears, (0..24_000).map(blast(300.0)));
+            out.iter().fold(0.0f32, |peak, x| peak.max(x.abs()))
+        };
+        ears.set_volume(0.0);
+        assert!(shot(&mut ears) < 1e-4);
+        ears.set_volume(1.0);
+        shot(&mut ears);
+        assert!(shot(&mut ears) > 0.5);
+    }
+
     /// How a click comes out half a second after a shot, by the size of the blocks
     /// and the pace of the world.
     fn after_a_shot(block: usize, pace: f32) -> f32 {
@@ -442,6 +470,23 @@ mod tests {
         levels.reverse();
         let at = |db: f32| levels.iter().position(|l| *l < levels[0] - db).unwrap();
         2.0 * (at(35.0) - at(5.0)) as f32 / RATE
+    }
+
+    /// Another gun that fires on after a loud shot, each time a little fainter.
+    #[test]
+    fn the_ear_recovers_while_someone_else_fires_on() {
+        for (fades, pace) in [(0.0, 1.0), (0.05, 1.0), (0.5, 1.0), (0.5, 0.1)] {
+            let mut ears = Ears::new();
+            ears.set_pace(pace);
+            let wave = |i: usize| {
+                let (shot, at) = (i / 4_800, i % 4_800);
+                let peak = if shot == 0 { 1_000.0 } else { 40.0 };
+                let left = 10f32.powf(-fades * i as f32 / RATE / 20.0);
+                if at < 96 { peak * left } else { 0.0 }
+            };
+            heard(&mut ears, (0..6 * OUTPUT_RATE as usize).map(wave));
+            assert!(ears.level < 118.0, "{fades} dB/s at {pace}: {}", ears.level);
+        }
     }
 
     #[test]
