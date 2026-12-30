@@ -40,6 +40,9 @@ const SMEARS: [f64; 3] = [2e-3, 8e-3, 28e-3];
 pub struct Round {
     aged: [Arc<[f32]>; AGES.len()],
     smeared: [Arc<[f32]>; SMEARS.len()],
+    /// The echoes of each [`room::BIN`], no two alike: one wave played bin after
+    /// bin would buzz.
+    spread: [Arc<[f32]>; room::BINS],
     action: Option<Arc<[f32]>>,
     directivity: Directivity,
     velocity: f64,
@@ -52,6 +55,7 @@ impl Round {
         Self {
             aged: AGES.map(|to| air::absorb(&blast::travel(&fired.wave, 1.0, to), to).into()),
             smeared,
+            spread: std::array::from_fn(|_| spread(&fired.wave, rng).into()),
             action: action::cycle(gun, fired.recoil, rng).map(Into::into),
             directivity: fired.directivity,
             velocity: fired.velocity,
@@ -71,20 +75,41 @@ impl Round {
     }
 }
 
+const COPIES_PER_MS: f64 = 12.0;
+
 /// The echo of `wave` off something rough: many small copies over `seconds`,
 /// with the energy of one.
 fn smear(wave: &[f32], seconds: f64, rng: &mut Rng) -> Vec<f32> {
-    const COPIES_PER_MS: f64 = 12.0;
     let count = (seconds * 1e3 * COPIES_PER_MS).max(8.0) as usize;
     let span = seconds * RATE;
-    let mut out = vec![0.0f32; wave.len() + (4.0 * span) as usize + 1];
     let copies: Vec<(usize, f32)> = (0..count)
         .map(|_| {
             let late = -f64::from(1.0 - rng.unit()).ln() * 0.5 * span;
             (late.min(4.0 * span) as usize, rng.signed())
         })
         .collect();
-    for (late, size) in &copies {
+    scattered_copies(wave, &copies, (4.0 * span) as usize + 1)
+}
+
+/// What comes back in one [`room::BIN`] from all over a place: as much in every
+/// part of it, for the next bin to go on from.
+fn spread(wave: &[f32], rng: &mut Rng) -> Vec<f32> {
+    let long = f64::from(room::BIN) * RATE;
+    let count = (f64::from(room::BIN) * 1e3 * COPIES_PER_MS) as usize;
+    let copies: Vec<(usize, f32)> = (0..count)
+        .map(|i| {
+            let late = (i as f64 + f64::from(rng.unit())) / count as f64 * long;
+            (late as usize, rng.signed())
+        })
+        .collect();
+    scattered_copies(wave, &copies, long as usize + 1)
+}
+
+/// `wave` as often as `copies` has it, each so late and so strong, with the
+/// energy of one.
+fn scattered_copies(wave: &[f32], copies: &[(usize, f32)], latest: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; wave.len() + latest];
+    for (late, size) in copies {
         for (o, w) in out[*late..].iter_mut().zip(wave) {
             *o += size * w;
         }
@@ -270,8 +295,8 @@ pub fn compose(
     }
     let fed = reverberant(shot, listener, &direct, site, hidden);
     let since = shot.at + frames((direct.distance - TRACED_FROM).max(0.0));
-    let smeared = round.smeared(room::BIN);
-    for (i, (bin, set_out)) in site.room.early.iter().zip(site.room.set_out).enumerate() {
+    let early = site.room.early.iter().zip(site.room.set_out);
+    for (i, ((bin, set_out), wave)) in early.zip(&round.spread).enumerate() {
         if bin[0] + bin[1] + bin[2] == 0.0 {
             continue;
         }
@@ -287,7 +312,7 @@ pub fn compose(
         };
         let gains = std::array::from_fn(|b| lean * fed[b] * bin[b].sqrt());
         play(Voice {
-            wave: smeared.clone(),
+            wave: wave.clone(),
             at: since + f64::from(i as f32 * room::BIN * OUTPUT_RATE as f32),
             into: head.ears(anywhere(rng), gains),
         });
@@ -518,12 +543,13 @@ fn ringing_out(
         return;
     };
     let since = shot.at + frames((distance - TRACED_FROM).max(0.0));
-    let smeared = shot.round.smeared(room::BIN);
-    for (i, bin) in site.room.early.iter().enumerate() {
+    // The other way round, so that the place does not echo the listener's own.
+    let waves = shot.round.spread.iter().rev();
+    for (i, (bin, wave)) in site.room.early.iter().zip(waves).enumerate() {
         let gains: [f32; 3] = std::array::from_fn(|b| gains[b] * bin[b].sqrt());
         if gains[0].max(gains[1]).max(gains[2]) > 1e-6 {
             play(Voice {
-                wave: smeared.clone(),
+                wave: wave.clone(),
                 at: since + f64::from(i as f32 * room::BIN * OUTPUT_RATE as f32),
                 into: head.ears(from, gains),
             });
@@ -935,6 +961,66 @@ mod tests {
         assert!(door > 30.0 * silent, "{door} {silent}");
         assert!(door > 10.0 * closed && closed > 0.0, "{door} {closed}");
         assert!((2.0..6.0).contains(&(gate / door)), "{gate} {door}");
+    }
+
+    /// The most any sound repeats itself 3 to 30 ms later, from 0 to 1.
+    fn repeats(sound: &[f32]) -> f32 {
+        let sharp: Vec<f32> = sound.windows(2).map(|w| w[1] - w[0]).collect();
+        let alike = |late: usize| {
+            let pairs = || sharp.iter().zip(&sharp[late..]);
+            let both: f32 = pairs().map(|(a, b)| a * b).sum();
+            let (one, other) = pairs().fold((0.0, 0.0), |(x, y), (a, b)| (x + a * a, y + b * b));
+            both / (one * other).sqrt()
+        };
+        (144..1440).map(alike).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_hall_heard_through_its_door_does_not_buzz() {
+        let round = round(Muzzle::FlashHider);
+        let hall = hall();
+        let shot = Shot {
+            around: Some(Beyond {
+                site: &hall,
+                number: 7,
+            }),
+            ..shot(&round, [5.0, 15.0, 0.0], [0.0, 1.0, 0.0], false)
+        };
+        let wall = Between::Wall {
+            around: Some([0.0, 12.0, 0.0]),
+            shared: 0.24,
+            thickness: 0.2,
+            material: Material::Concrete,
+        };
+        for site in [field(), self::hall()] {
+            let mut mixer = Mixer::microphone();
+            mixer.enter(Place::new(&site.room));
+            mixer.enter_beyond(7, Place::new(&hall.room));
+            voices(&shot, &site, &wall)
+                .into_iter()
+                .for_each(|v| mixer.play(v));
+            let mut out = vec![[0.0f32; 2]; 12_000];
+            mixer.render(&mut out);
+            let left: Vec<f32> = out.iter().map(|x| x[0]).collect();
+            let again = repeats(&left);
+            assert!(again < 0.25, "{again}");
+        }
+    }
+
+    #[test]
+    fn each_part_of_the_early_echoes_runs_on_into_the_next() {
+        let click = [1.0f32];
+        let long = (f64::from(room::BIN) * RATE) as usize;
+        let mut rng = Rng::new(3);
+        let mut thirds = [0.0f32; 3];
+        for _ in 0..200 {
+            let part = spread(&click, &mut rng);
+            for (i, x) in part.iter().enumerate() {
+                thirds[(3 * i / long).min(2)] += x * x;
+            }
+        }
+        let [first, _, last] = thirds;
+        assert!((first / last - 1.0).abs() < 0.1, "{thirds:?}");
     }
 
     #[test]
