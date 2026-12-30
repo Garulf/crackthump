@@ -1332,6 +1332,9 @@ fn ringing_out(
         from: Bearing::new(mouth.from, head.right),
         wide: (mouth.wide / 2.0).atan2(mouth.outside).sin(),
     };
+    // What gets out by the way out is what goes there; walls let all of it by.
+    let outwards = (mouth.inside > 0.0).then(|| mouth.from.map(|x| -x));
+    let goes_out = |after: f32| outwards.map_or(1.0, |way| site.room.goes(way, after));
     let mut hear = |echo: &Flown, when: f32, inside: [f32; 3], in_lines: bool| {
         let gains = std::array::from_fn(|b| mouth.gains[b] * inside[b]);
         if is_faint(gains) {
@@ -1361,8 +1364,8 @@ fn ringing_out(
             let ahead = leaning(unit(sub(gate, shot.muzzle)));
             leaves_open_ends(front.depth, after, ahead.powi(2))
         }
-        (_, Some(shares)) => set_out_towards(shares, leaning),
-        (_, None) => 1.0,
+        (_, Some(shares)) => goes_out(after) * set_out_towards(shares, leaning),
+        (_, None) => goes_out(after),
     };
     // Others than theirs, so that the place does not echo the listener's own.
     let waves = round.thrown.other_spread();
