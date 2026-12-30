@@ -3,6 +3,7 @@
 //! wall in the way leaves of the sound.
 
 use crate::air;
+use crate::fresnel::{Edge, through as through_a_frame};
 
 pub type Vec3 = [f32; 3];
 
@@ -197,12 +198,10 @@ pub enum Between {
         shared: f32,
     },
     Wall {
-        /// The best way around: the point it bends at.
-        around: Option<Vec3>,
+        /// The best way around.
+        around: Option<Way>,
         /// The way round the other side.
-        other: Option<Vec3>,
-        /// The far edge of the gap that the way round goes by, if that is narrow.
-        beyond: Option<Vec3>,
+        other: Option<Way>,
         /// The share of the gun's directions that lead to something the
         /// listener sees, by a room in between if need be: what of its sound
         /// gets to the room they are in.
@@ -211,6 +210,28 @@ pub enum Between {
         thickness: f32,
         material: Material,
     },
+}
+
+/// A way round what is between.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Way {
+    /// Where it bends, right by an edge.
+    pub bend: Vec3,
+    /// The far edge of the gap that it goes through, if that is narrow.
+    pub beyond: Option<Vec3>,
+    /// What the gap ends at across that: a window's sill and lintel.
+    pub frame: [Option<Vec3>; 2],
+}
+
+impl Way {
+    /// Round an edge with nothing else near.
+    pub fn by(bend: Vec3) -> Self {
+        Self {
+            bend,
+            beyond: None,
+            frame: [None; 2],
+        }
+    }
 }
 
 /// One of [`LEVEL`] level directions, `turned` by a part of the angle between
@@ -360,53 +381,38 @@ fn crossing(to: Vec3, ours: Vec3, theirs: Vec3) -> Option<(f32, f32)> {
     })
 }
 
-/// The part of the pressure an edge leaves of a sound that it cuts into by `v`,
-/// a Fresnel number, or is as far out of the way of when that is negative: the
-/// knife-edge formula of ITU-R P.526.
-fn past_an_edge(v: f32) -> f32 {
-    (1.0 / (2.213 * ((v - 0.1).hypot(1.0) + v - 0.1))).min(1.0)
-}
-
-/// [`past_an_edge`]'s number for a way that much longer than the free one, m.
-fn cut_by(longer: f32, hz: f64) -> f32 {
-    (4.0 * longer.max(0.0) * hz as f32 / air::SOUND_SPEED as f32).sqrt()
-}
-
 /// Pressure at the listener from a sound of 1 at a metre that bends round an
-/// edge: Macdonald's solution for a rigid half plane, with a knife edge's for
-/// its two Fresnel integrals. One is of the sound itself, the other of its
-/// mirror image in the screen, which is taken to stand halfway between the two
-/// ways.
+/// edge.
 pub fn diffraction(gun: Vec3, edge: Vec3, listener: Vec3) -> [f32; 3] {
+    round(gun, &Way::by(edge), listener)
+}
+
+/// The same by a way that other edges may be near: the listener is on the free
+/// side of those.
+pub(crate) fn round(gun: Vec3, way: &Way, listener: Vec3) -> [f32; 3] {
     let straight = length(sub(listener, gun));
-    by_an_edge(gun, edge, listener, false).map(|part| part / straight.max(1e-3))
+    let long = length(sub(way.bend, gun)) + length(sub(listener, way.bend));
+    let beside = |edge, long| Edge::new(gun, edge, listener, long, false);
+    let [below, above] = way.frame.map(|edge| Some(beside(edge?, long)));
+    through_a_frame([
+        Some(Edge::new(gun, way.bend, listener, straight, true)),
+        way.beyond.map(|edge| beside(edge, straight)),
+        below,
+        above,
+    ])
+    .map(|part| part / straight.max(1e-3))
 }
 
 /// The part of the pressure that an edge beside the straight way from the gun to
 /// the listener leaves of what comes along it.
 pub fn beside(gun: Vec3, edge: Vec3, listener: Vec3) -> [f32; 3] {
-    by_an_edge(gun, edge, listener, true).map(|part| part.min(1.0))
+    between_edges(gun, [Some(edge), None, None, None], listener)
 }
 
-fn by_an_edge(gun: Vec3, edge: Vec3, listener: Vec3, in_sight: bool) -> [f32; 3] {
-    let (before, after) = (length(sub(edge, gun)), length(sub(listener, edge)));
-    let over = before + after;
-    let straight = length(sub(listener, gun)).min(over);
-    let mirrored = (before - after).abs();
-    air::BANDS_HZ.map(|hz| {
-        let bent = |unhindered: f32| {
-            straight
-                * (2.0 / (over * (over + unhindered))).sqrt()
-                * past_an_edge(cut_by(over - unhindered, hz))
-        };
-        // What comes straight is as strong however far off the edge is.
-        let direct = if in_sight {
-            past_an_edge(-cut_by(over - straight, hz))
-        } else {
-            bent(straight)
-        };
-        direct + bent(mirrored)
-    })
+/// The same for a frame: edges to the left, the right, below and above.
+pub(crate) fn between_edges(gun: Vec3, edges: [Option<Vec3>; 4], listener: Vec3) -> [f32; 3] {
+    let straight = length(sub(listener, gun));
+    through_a_frame(edges.map(|edge| Some(Edge::new(gun, edge?, listener, straight, false))))
 }
 
 /// What leaks by the windows, doors and gaps no real building is without.
@@ -497,7 +503,8 @@ mod tests {
 
     /// The exact field behind a rigid half plane (Svensson and others 1999)
     /// against the free one, dB at 250 and 8000 Hz: on the edge of the
-    /// shadow, by a low wall, and close behind a high one.
+    /// shadow, by a low wall, and close behind a high one. Ours is of the whole
+    /// band around them, of which the lower tones get round better.
     #[test]
     fn an_edge_shades_as_the_exact_solution_has_it() {
         for (gun, listener, low, high) in [
@@ -509,7 +516,7 @@ mod tests {
             let straight = length(sub(listener, gun));
             for (band, exact) in [(0, low), (2, high)] {
                 let db = -20.0 * (left[band] * straight).log10();
-                assert!((db - exact).abs() < 0.3, "{db} against {exact}");
+                assert!((-1.2..0.3).contains(&(db - exact)), "{db} against {exact}");
             }
         }
     }

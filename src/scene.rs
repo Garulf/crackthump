@@ -2,8 +2,8 @@
 //! listener's ears.
 
 use crate::acoustics::{
-    Between, DIRECTIONS, Hit, Surroundings, Vec3, along, beside, diffraction, dot, length, sub,
-    through, unit,
+    self, Between, DIRECTIONS, Hit, Surroundings, Vec3, Way, along, between_edges, dot, length,
+    sub, through, unit,
 };
 use crate::action;
 use crate::air;
@@ -653,7 +653,6 @@ fn ways(shot: &Shot, listener: &Listener, between: &Between) -> Vec<Path> {
     let Between::Wall {
         around,
         other,
-        beyond,
         thickness,
         material,
         ..
@@ -665,49 +664,38 @@ fn ways(shot: &Shot, listener: &Listener, between: &Between) -> Vec<Path> {
             between,
         ))];
     };
-    let round = |bend: Vec3, beyond: Option<Vec3>| {
-        let way = length(sub(bend, shot.muzzle)) + length(sub(listener.position, bend));
-        let way = way.max(distance);
-        let air = air::transmission(f64::from(way));
-        let edge = by_a_gap(shot.muzzle, bend, beyond, listener.position);
-        let lean = towards(sub(bend, shot.muzzle));
+    let round = |way: &Way| {
+        let long = length(sub(way.bend, shot.muzzle)) + length(sub(listener.position, way.bend));
+        let long = long.max(distance);
+        let air = air::transmission(f64::from(long));
+        let edge = acoustics::round(shot.muzzle, way, listener.position);
+        let lean = towards(sub(way.bend, shot.muzzle));
         Path {
-            distance: way,
-            from: unit(sub(bend, listener.position)),
+            distance: long,
+            from: unit(sub(way.bend, listener.position)),
             lean,
             gains: std::array::from_fn(|b| lean * air[b] * edge[b]),
         }
     };
-    let mut ways: Vec<Path> = (around.iter().map(|bend| round(*bend, *beyond)))
-        .chain(other.iter().map(|bend| round(*bend, None)))
+    let mut ways: Vec<Path> = (around.iter().chain(other).map(round))
         .chain([straight(through(*material, *thickness))])
         .collect();
     ways.sort_by(|a, b| b.loudness().total_cmp(&a.loudness()));
     ways
 }
 
-/// [`diffraction`] by an edge, but for what the other side of a gap keeps back:
-/// the listener is on the free side of that.
-pub(crate) fn by_a_gap(gun: Vec3, edge: Vec3, beyond: Option<Vec3>, listener: Vec3) -> [f32; 3] {
-    const LEAST: f32 = 0.05;
-    let by = diffraction(gun, edge, listener);
-    let straight = length(sub(listener, gun)).max(1e-3);
-    let left = beyond.map_or([1.0; 3], |far| beside(gun, far, listener));
-    std::array::from_fn(|b| (by[b] - (1.0 - left[b]) / straight).clamp(LEAST * by[b], by[b]))
-}
-
-/// The part of the pressure that what stands beside the free way leaves: each
-/// edge takes some of what would come past it.
+/// The part of the pressure that what stands beside the free way leaves.
 pub(crate) fn past_the_edges(gun: Vec3, listener: Vec3, between: &Between) -> [f32; 3] {
-    /// What gets through the narrowest opening that is seen through.
-    const LEAST: f32 = 0.05;
-    let [left, right, below, above] = match *between {
+    let edges = match *between {
         Between::Edges(edges) => edges,
         Between::Opening { at, wide, tall, .. } => {
             let [x, y, _] = sub(listener, gun);
             let aside = unit([-y, x, 0.0]);
             let post = |half: f32| Some(along(at, aside, half * wide));
-            let level = |up: f32| move |far: f32| along(at, [0.0, 0.0, up], far);
+            // The sill and lintel were measured at the height of the line of
+            // sight, which can pass to either side of the middle of the frame.
+            let sight = along(at, aside, -dot(sub(at, gun), aside));
+            let level = |up: f32| move |far: f32| along(sight, [0.0, 0.0, up], far);
             [
                 post(0.5),
                 post(-0.5),
@@ -717,18 +705,7 @@ pub(crate) fn past_the_edges(gun: Vec3, listener: Vec3, between: &Between) -> [f
         }
         Between::Nothing | Between::Wall { .. } => return [1.0; 3],
     };
-    // What two edges side by side take adds up; a frame lets by what each of its
-    // two pairs does of what the other leaves.
-    let by_pair = |pair: [Option<Vec3>; 2]| {
-        let mut left = [1.0; 3];
-        for edge in pair.into_iter().flatten() {
-            let part = beside(gun, edge, listener);
-            (left.iter_mut().zip(part)).for_each(|(left, part)| *left -= 1.0 - part);
-        }
-        left.map(|left: f32| left.max(LEAST))
-    };
-    let (level, upright) = (by_pair([left, right]), by_pair([below, above]));
-    std::array::from_fn(|b| level[b] * upright[b])
+    between_edges(gun, edges, listener)
 }
 
 /// How high doors and windows are, m: so far below and above the line of sight,
@@ -764,7 +741,7 @@ impl Door {
     /// sees some of what is round the gun.
     fn beside(gun: Vec3, listener: Vec3, between: &Between) -> Option<Self> {
         let Between::Wall {
-            around: Some(edge),
+            around: Some(Way { bend: edge, .. }),
             shared,
             ..
         } = *between
@@ -1070,14 +1047,13 @@ fn reverberant(
         Between::Opening { at, wide, tall, .. } => (at, wide, high(tall), 0.0, [0.0; 3]),
         Between::Wall {
             other: _,
-            beyond: _,
             around,
             shared,
             thickness,
             material,
         } => {
             let half_way = along(shot.muzzle, sub(listener.position, shot.muzzle), 0.5);
-            let at = around.unwrap_or(half_way);
+            let at = around.map_or(half_way, |way| way.bend);
             let wide = shared * std::f32::consts::TAU * length(sub(at, shot.muzzle));
             let area = wall_of(site.room.mean_path);
             let straight = length(sub(listener.position, shot.muzzle));
@@ -1284,12 +1260,11 @@ fn let_out(gun: Vec3, listener: Vec3, between: &Between, theirs: &Site) -> Optio
         }
         Between::Wall {
             other: _,
-            beyond: _,
             around,
             shared,
             thickness,
             material,
-        } => (around, shared, thickness, material),
+        } => (around.map(|way| way.bend), shared, thickness, material),
     };
     let straight = length(sub(listener, gun)).max(FEWEST_METRES);
     let (inside, outside) = around.map_or((0.0, straight), |bend| {
@@ -1494,6 +1469,28 @@ mod tests {
     use crate::interior::calibrate;
     use crate::mixer::Mixer;
 
+    #[test]
+    fn a_window_seen_near_one_post_keeps_its_sill_on_the_sightline() {
+        let gun = [0.5, 4.0, 1.0];
+        let listener = [0.5, -8.0, 1.0];
+        let window = Between::Opening {
+            at: [0.0, 0.0, 1.0],
+            wide: 1.25,
+            tall: [Some(0.03125), Some(1.125)],
+            shared: 0.1,
+        };
+        let edges = Between::Edges([
+            Some([0.625, 0.0, 1.0]),
+            Some([-0.625, 0.0, 1.0]),
+            Some([0.5, 0.0, 0.96875]),
+            Some([0.5, 0.0, 2.125]),
+        ]);
+        assert_eq!(
+            past_the_edges(gun, listener, &window),
+            past_the_edges(gun, listener, &edges)
+        );
+    }
+
     const M4: &str = "Colt M4A1";
 
     fn round(muzzle: Muzzle) -> Round {
@@ -1608,9 +1605,8 @@ mod tests {
         let level = |at: f32| {
             let between = if at < 2.0 {
                 Between::Wall {
-                    around: Some(edge),
+                    around: Some(Way::by(edge)),
                     other: None,
-                    beyond: None,
                     shared: 0.5,
                     thickness: 0.2,
                     material: Material::Brick,
@@ -1637,9 +1633,8 @@ mod tests {
         let shot = shot(&round, [0.0, 40.0, 0.0], [1.0, 0.0, 0.0], false);
         let clear = ways(&shot, &listener(), &Between::Nothing)[0].gains;
         let wall = Between::Wall {
-            around: Some([3.0, 20.0, 0.0]),
+            around: Some(Way::by([3.0, 20.0, 0.0])),
             other: None,
-            beyond: None,
             shared: 0.0,
             thickness: 0.2,
             material: Material::Concrete,
@@ -1657,9 +1652,8 @@ mod tests {
         let round = round(Muzzle::FlashHider);
         let shot = shot(&round, [0.0, 4.0, 0.0], [1.0, 0.0, 0.0], false);
         let wall = Between::Wall {
-            around: Some([6.0, 2.0, 0.0]),
+            around: Some(Way::by([6.0, 2.0, 0.0])),
             other: None,
-            beyond: None,
             shared: 0.0,
             thickness: 0.1,
             material: Material::Plaster,
@@ -1682,7 +1676,6 @@ mod tests {
             let wall = Between::Wall {
                 around: None,
                 other: None,
-                beyond: None,
                 shared: 0.0,
                 thickness,
                 material: Material::Fabric,
@@ -1719,7 +1712,6 @@ mod tests {
         let fed = |shared| {
             let wall = Between::Wall {
                 other: None,
-                beyond: None,
                 around: None,
                 shared,
                 thickness: 0.2,
@@ -1748,8 +1740,7 @@ mod tests {
         let heard = |shared, around| {
             let wall = Between::Wall {
                 other: None,
-                beyond: None,
-                around: Some([0.0, 12.0, 0.0]),
+                around: Some(Way::by([0.0, 12.0, 0.0])),
                 shared,
                 thickness: 0.2,
                 material: Material::Concrete,
@@ -1812,8 +1803,7 @@ mod tests {
         });
         let behind = late(Between::Wall {
             other: None,
-            beyond: None,
-            around: Some([0.7, 12.0, 0.0]),
+            around: Some(Way::by([0.7, 12.0, 0.0])),
             shared,
             thickness: 0.2,
             material: Material::Concrete,
@@ -1975,9 +1965,8 @@ mod tests {
             ..shot(&round, [5.0, 15.0, 0.0], [0.0, 1.0, 0.0], false)
         };
         let wall = Between::Wall {
-            around: Some([0.0, 12.0, 0.0]),
+            around: Some(Way::by([0.0, 12.0, 0.0])),
             other: None,
-            beyond: None,
             shared: 0.24,
             thickness: 0.2,
             material: Material::Concrete,
@@ -2053,8 +2042,7 @@ mod tests {
                 },
                 Between::Wall {
                     other: None,
-                    beyond: None,
-                    around: Some(at),
+                    around: Some(Way::by(at)),
                     shared,
                     thickness: 0.2,
                     material: Material::Concrete,
@@ -2106,9 +2094,8 @@ mod tests {
         let heard = |deep: f32| {
             // A gate as wide for both.
             let wall = Between::Wall {
-                around: Some([0.0, 12.0, 0.0]),
+                around: Some(Way::by([0.0, 12.0, 0.0])),
                 other: None,
-                beyond: None,
                 shared: 0.4 / deep,
                 thickness: 1.0,
                 material: Material::Concrete,

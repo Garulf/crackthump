@@ -10,6 +10,7 @@ pub mod arsenal;
 pub mod blast;
 pub mod cartridge;
 mod ears;
+mod fresnel;
 pub mod gas;
 pub mod head;
 pub mod interior;

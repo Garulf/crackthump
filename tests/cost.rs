@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use crackthump::acoustics::{Between, Material, boxed};
+use crackthump::acoustics::{Between, Material, Way, boxed};
 use crackthump::arsenal::gun;
 use crackthump::interior::calibrate;
 use crackthump::mixer::{Mixer, OUTPUT_RATE, Place};
@@ -42,9 +42,8 @@ fn a_firefight() {
     let walls = [4.0, 5.0, 3.0, 4.0, 1.4, 1.6].map(Some);
     let theirs = Site::new(boxed([0.0; 3], walls, Material::Plaster, Material::Wood));
     let hidden = Between::Wall {
-        around: Some([4.0, 48.0, 0.0]),
+        around: Some(Way::by([4.0, 48.0, 0.0])),
         other: None,
-        beyond: None,
         shared: 0.05,
         thickness: 0.2,
         material: Material::Brick,

@@ -5,7 +5,7 @@ mod wav;
 
 use std::path::PathBuf;
 
-use crackthump::acoustics::{Between, Material, Surroundings, Vec3, boxed, unit};
+use crackthump::acoustics::{Between, Material, Surroundings, Vec3, Way, boxed, unit};
 use crackthump::arsenal::{Muzzle, gun};
 use crackthump::interior::calibrate;
 use crackthump::mixer::{Mixer, OUTPUT_RATE, Place};
@@ -120,9 +120,8 @@ fn takes() -> Vec<Take> {
         rounds_a_minute: 600.0,
     };
     let corner = Between::Wall {
-        around: Some([8.5, 30.0, 0.0]),
+        around: Some(Way::by([8.5, 30.0, 0.0])),
         other: None,
-        beyond: None,
         shared: 0.3,
         thickness: 10.0,
         material: Material::Brick,
@@ -130,7 +129,6 @@ fn takes() -> Vec<Take> {
     let next_room = Between::Wall {
         around: None,
         other: None,
-        beyond: None,
         shared: 0.0,
         thickness: 0.12,
         material: Material::Plaster,

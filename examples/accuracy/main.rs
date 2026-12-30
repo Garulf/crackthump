@@ -10,8 +10,8 @@ mod town;
 use std::process::ExitCode;
 
 use crackthump::acoustics::{
-    Between, DIRECTIONS, LEAKS_DB, Material, Surroundings, Vec3, along, beside, boxed, diffraction,
-    direction, length, sub, through,
+    Between, DIRECTIONS, LEAKS_DB, Material, Surroundings, Vec3, Way, along, beside, boxed,
+    diffraction, direction, length, sub, through,
 };
 use crackthump::air;
 use crackthump::arsenal::{Gun, Muzzle, gun};
@@ -1689,8 +1689,7 @@ fn by_the_door(door: &Door, gun: Vec3, listener: Vec3) -> Between {
     } else {
         Between::Wall {
             other: None,
-            beyond: None,
-            around: Some(jamb((by - middle[0]).signum())),
+            around: Some(Way::by(jamb((by - middle[0]).signum()))),
             shared,
             thickness: 0.3,
             material: Material::Concrete,
