@@ -160,6 +160,9 @@ pub struct Search {
     all: bool,
     /// What was found last time, and how often it was looked for.
     before: Option<Between>,
+    /// Whether the wall found last, or this time, was seen by at a slit.
+    was_a_slit: bool,
+    is_a_slit: bool,
     looks: u32,
     front: Option<Front>,
     /// The way over the wall.
@@ -236,6 +239,8 @@ impl Search {
             step: Step::Front,
             all: true,
             before: None,
+            was_a_slit: false,
+            is_a_slit: false,
             looks: 0,
             front: None,
             over: None,
@@ -276,6 +281,7 @@ impl Search {
         *self = Self {
             all: all || self.step != Step::Done,
             before: self.found(),
+            was_a_slit: self.is_a_slit || (self.was_a_slit && !self.done()),
             looks: self.looks,
             last_beside: self.gap_middle().or(self.beside).or(self.last_beside),
             last_other: (self.other)
@@ -328,7 +334,11 @@ impl Search {
                     thickness,
                     material,
                 },
-                (Some(before), None) if !matches!(before, Between::Wall { .. }) => before,
+                (Some(before), None)
+                    if self.was_a_slit || !matches!(before, Between::Wall { .. }) =>
+                {
+                    before
+                }
                 _ => self.result(),
             });
         }
@@ -1666,49 +1676,84 @@ impl Search {
         view: &Outlook<LEVEL>,
     ) -> Result<Step, L::Error> {
         /// How far they may be past the door, or before it, m.
-        const NEAR: [f32; 2] = [0.4, 1.6];
+        const NEAR: [f32; 2] = [0.4, 2.1];
         /// Of what is far off only the way there counts, m.
         const SEEN: f32 = 8.0;
+        /// So near to it they end on the face of the wall, m.
+        const FACE: f32 = 2.0 * OFF_THE_WALL;
+        const MORE: f32 = 0.3;
         let straight = self.straight();
         let ahead = |point: Vec3| dot(sub(point, self.gun), straight);
         let apart = length(sub(self.listener, self.gun));
         let mut seen: [Option<(Vec3, Option<Hit>)>; LEVEL] = [None; LEVEL];
         for (i, seen) in seen.iter_mut().enumerate() {
             let way = view.way(i as f32);
-            if dot(way, straight) > 0.1 {
+            if dot(way, straight) > 0.2 {
                 let point = along(self.listener, way, view.clear[i].min(SEEN));
                 *seen = Some((point, look.look(self.gun, point, Some(self.gun))?));
             }
         }
-        let seen = seen.iter().flatten();
         let is_wall = |hit: &&Hit| {
             let off = ahead(hit.point) - apart;
             dot(hit.normal, straight) < -0.5 && (-NEAR[0]..NEAR[1]).contains(&off)
         };
-        let walls = seen.clone().filter_map(|(_, hit)| hit.as_ref());
+        let walls = seen.iter().flatten().filter_map(|(_, hit)| hit.as_ref());
         let nearest = |a: &&Hit, b: &&Hit| ahead(a.point).total_cmp(&ahead(b.point));
-        let Some(wall) = walls.filter(is_wall).min_by(nearest) else {
+        let wall = match walls.filter(is_wall).min_by(nearest) {
+            Some(wall) => Some(*wall),
+            None => self.wall_behind(look, view)?.filter(|hit| is_wall(&hit)),
+        };
+        let Some(wall) = wall else {
             return Ok(Step::Close(0));
         };
         let inside = ahead(wall.point) + 0.5 * OFF_THE_WALL;
         // How far to either side of the straight way they still see each other's
         // there, and no more.
-        let mut posts = [[0.0f32, f32::INFINITY]; 2];
-        for (point, hit) in seen {
-            let part = inside / ahead(*point);
+        // Where the listener sees the wall itself, not one along the way.
+        let is_there = |i: usize| {
+            (seen[i % LEVEL]).is_some_and(|(p, _)| (0.0..FACE).contains(&(inside - ahead(p))))
+        };
+        let across = |(i, seen): (usize, &Option<(Vec3, Option<Hit>)>)| {
+            let (point, hit) = (*seen)?;
+            let part = inside / ahead(point);
             if part < 1.0 {
-                let aside = self.aside(along(self.gun, sub(*point, self.gun), part));
-                let [free, shut] = &mut posts[usize::from(aside < 0.0)];
-                match hit {
-                    None => *free = free.max(aside.abs()),
-                    Some(_) => *shut = shut.min(aside.abs()),
-                }
+                let there = along(self.gun, sub(point, self.gun), part);
+                return Some((self.aside(there), hit.is_none()));
             }
+            let is_face = is_there(i) && (is_there(i + 1) || is_there(i + LEVEL - 1));
+            is_face.then(|| (self.aside(point), false))
+        };
+        let across = || seen.iter().enumerate().filter_map(across);
+        let posts = [1.0, -1.0].map(|side| {
+            let there = |is_free: bool| {
+                across()
+                    .filter(move |(aside, free)| *free == is_free && aside * side >= 0.0)
+                    .map(|(aside, _)| aside.abs())
+            };
+            let shut = there(false).fold(f32::INFINITY, f32::min);
+            // Past the post is another opening, if any.
+            let free = there(true)
+                .filter(|aside| *aside < shut)
+                .fold(0.0, f32::max);
+            [free, shut]
+        });
+        let [left, right] = posts.map(|[_, shut]| shut);
+        let is_open = across().any(|(aside, free)| free && -right < aside && aside < left);
+        if !is_open || !left.is_finite() || !right.is_finite() {
+            return Ok(Step::Close(0));
         }
-        if posts
-            .iter()
-            .any(|[free, shut]| !shut.is_finite() || free > shut)
-        {
+        // A passage as wide as where they stand is no door, whatever juts into it.
+        let wide: f32 = posts.iter().map(|[free, shut]| 0.5 * (free + shut)).sum();
+        let beside = [1.0, -1.0].map(|side| {
+            (0..LEVEL)
+                .filter(|i| dot(view.way(*i as f32), straight).abs() < 0.4)
+                .map(|i| along(self.listener, view.way(i as f32), view.clear[i]))
+                .filter(|end| ahead(*end) < inside - FACE)
+                .map(|end| side * self.aside(end))
+                .filter(|aside| *aside > 0.0)
+                .fold(f32::INFINITY, f32::min)
+        });
+        if beside[0] + beside[1] < wide + MORE {
             return Ok(Step::Close(0));
         }
         let [x, y, _] = wall.normal;
@@ -1716,6 +1761,26 @@ impl Search {
         self.inside = inside;
         self.posts[..2].copy_from_slice(&posts.map(Some));
         Ok(Step::Post(0))
+    }
+
+    /// What stands nearest to the listener on the side away from the gun, as the
+    /// gun sees it: in front of a door the wall that the door is in.
+    fn wall_behind<L: Look>(
+        &self,
+        look: &mut L,
+        view: &Outlook<LEVEL>,
+    ) -> Result<Option<Hit>, L::Error> {
+        const INTO: f32 = 0.3;
+        let straight = self.straight();
+        let off = |i: &usize| view.clear[*i] * dot(view.way(*i as f32), straight);
+        let nearest = (0..LEVEL)
+            .filter(|i| dot(view.way(*i as f32), straight) > 0.35)
+            .min_by(|a, b| off(a).total_cmp(&off(b)));
+        let Some(i) = nearest else {
+            return Ok(None);
+        };
+        let point = along(self.listener, view.way(i as f32), view.clear[i] + INTO);
+        look.look(self.gun, point, Some(self.gun))
     }
 
     fn after_post(&mut self, side: usize) -> Step {
@@ -1754,7 +1819,7 @@ impl Search {
         if front.thickness < WALL {
             return Ok(Step::Post(2));
         }
-        (self.front, self.shared) = (Some(front), 0.0);
+        (self.front, self.shared, self.is_a_slit) = (Some(front), 0.0, true);
         Ok(Step::Over(0))
     }
 
@@ -2103,6 +2168,57 @@ mod tests {
             };
             assert!(shared > 0.02, "{y}: {shared}");
         }
+        // Nor is the wall gone while it is looked at again.
+        let (gun, listener) = ([0.13, -3.57, 0.0], [3.4, 8.7, 0.0]);
+        let mut search = Search::new(gun, listener);
+        plan.search(&mut search);
+        search.again(gun, listener, true);
+        let view = plan.view(listener);
+        while !search.done() {
+            search.step(&mut plan, &view).unwrap();
+            let found = search.found();
+            assert!(matches!(found, Some(Between::Wall { .. })), "{found:?}");
+        }
+    }
+
+    /// Whatever the rays round the listener end on, from in the door on.
+    #[test]
+    fn a_door_is_behind_a_listener_until_they_are_well_out_of_it() {
+        let wall = |x: [f32; 2], y: [f32; 2]| [x, y, [-1.5, 1.5]];
+        let plan = |blocks| Plan {
+            window: None,
+            blocks,
+            walls: vec![],
+            high: 1.5,
+            rays: 0,
+        };
+        let hall = plan(vec![
+            wall([-6.0, -0.6], [-0.1, 0.1]),
+            wall([0.6, 6.0], [-0.1, 0.1]),
+        ]);
+        let mut gaps = [[-12.0, -3.0], [-1.8, 1.0], [2.2, 5.0], [6.2, 12.0]]
+            .map(|y| [-1.5, 1.5].map(|x| wall([x - 0.1, x + 0.1], y)));
+        let mut corridor = plan(gaps.as_flattened_mut().to_vec());
+        for x in [-5.0, 5.0] {
+            corridor
+                .blocks
+                .push(wall([x - 0.1, x + 0.1], [-12.0, 12.0]));
+        }
+        let mut hall = hall;
+        for i in 0..18 {
+            let y = 0.03 + 0.1 * i as f32;
+            let found = hall.between([0.13, y + 3.6, 0.0], [0.13, y, 0.0]);
+            let Between::Behind { wide, .. } = found else {
+                panic!("{y}: {found:?}");
+            };
+            assert!((0.9..1.5).contains(&wide), "{y}: {wide}");
+        }
+        let doors = (0..60).filter(|i| {
+            let y = -2.5 + 0.1 * *i as f32;
+            let found = corridor.between([0.13, y + 3.6, 0.0], [0.13, y, 0.0]);
+            matches!(found, Between::Behind { .. })
+        });
+        assert!(doors.count() < 4);
     }
 
     #[test]
