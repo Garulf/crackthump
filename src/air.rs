@@ -51,7 +51,7 @@ pub fn transmission(metres: f64) -> [f32; 3] {
 /// `wave`, at [`RATE`], after `metres` of air.
 pub fn absorb(wave: &[f32], metres: f64) -> Vec<f32> {
     /// The answer to a click fits in this many samples either side.
-    const SIDE: usize = 48;
+    const SIDE: usize = 96;
     const TONES: usize = 512;
     let left: Vec<f64> = (0..TONES)
         .map(|i| {
@@ -67,19 +67,25 @@ pub fn absorb(wave: &[f32], metres: f64) -> Vec<f32> {
                 .enumerate()
                 .map(|(i, l)| l * ((i as f64 + 0.5) * turn).cos())
                 .sum();
-            (sum / TONES as f64) as f32
+            // Cut off sharply it would leave notches where little is left.
+            let out = (2.0 * n as f64 / (SIDE + 1) as f64 - 1.0).max(0.0);
+            let taper = (0.5 * std::f64::consts::PI * out).cos();
+            (sum / TONES as f64 * taper * taper) as f32
         })
         .collect();
-    (0..wave.len())
-        .map(|i| {
-            let (from, to) = (i.saturating_sub(SIDE), (i + SIDE + 1).min(wave.len()));
-            wave[from..to]
-                .iter()
-                .enumerate()
-                .map(|(k, x)| x * click[(from + k).abs_diff(i)])
-                .sum()
-        })
-        .collect()
+    let mut out: Vec<f32> = wave.iter().map(|x| x * click[0]).collect();
+    // A tap at a time over the whole wave: that way the compiler takes many
+    // samples at once.
+    for (n, tap) in click.iter().enumerate().skip(1) {
+        let later = n.min(wave.len());
+        for (o, x) in out[later..].iter_mut().zip(wave) {
+            *o += tap * x;
+        }
+        for (o, x) in out.iter_mut().zip(&wave[later..]) {
+            *o += tap * x;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -104,6 +110,28 @@ mod tests {
                 (loss - standard).abs() < 0.5,
                 "{hz} Hz: {loss} against {standard}"
             );
+        }
+    }
+
+    /// The higher, the less is left: no tone is taken out on its own.
+    #[test]
+    fn far_off_the_treble_falls_without_notches() {
+        let mut click = vec![0.0; 401];
+        click[200] = 1.0;
+        for metres in [28.0, 66.0, 160.0] {
+            let heard = absorb(&click, metres);
+            let left = |hz: f64| -> f64 {
+                let turn = std::f64::consts::TAU * hz / RATE;
+                (heard.iter().enumerate())
+                    .map(|(i, x)| f64::from(*x) * (turn * (i as f64 - 200.0)).cos())
+                    .sum::<f64>()
+                    .abs()
+            };
+            for khz in 2..46 {
+                let hz = 1e3 * f64::from(khz);
+                let (lower, higher) = (left(hz), left(hz + 1e3));
+                assert!(higher < lower.max(3e-4), "{metres} m, {hz} Hz");
+            }
         }
     }
 

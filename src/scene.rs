@@ -454,9 +454,11 @@ impl Site {
         (self.room.lateness).map(|late| (-0.5 * over / late).exp())
     }
 
-    /// Which of [`SMEARS`] what reverberates has been through.
+    /// Which of [`SMEARS`] what the lines are sent has been through. They take
+    /// what the air does after that.
     fn scattered(&self) -> usize {
-        nearest_smear(6.0 * self.room.mean_path)
+        let begins = room::RINGS_AFTER * air::SOUND_SPEED as f32;
+        nearest_smear((6.0 * self.room.mean_path).min(begins))
     }
 }
 
