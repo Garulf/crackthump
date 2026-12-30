@@ -8,6 +8,8 @@ use crate::mixer::OUTPUT_RATE;
 /// Frames that a value between two of them is made of.
 const TAPS: usize = 32;
 const STEPS: usize = 128;
+/// How many frames of what is made finer go into one of the world's.
+pub const FINER: usize = 2;
 /// How much later everything comes out than it went in, frames of the world.
 #[cfg(test)]
 pub const DELAY: usize = TAPS / 2 + 1;
@@ -55,9 +57,16 @@ pub struct Pace {
     heard: f32,
     /// The world's last [`TAPS`] frames and room for new ones.
     kept: Vec<[f32; 2]>,
+    /// As many of what is made finer, and how many frames of the world ago
+    /// there was any.
+    fine: Vec<[f32; 2]>,
+    without_fine: usize,
     /// Where each frame lies, from the plan to the playing of it.
     places: Vec<(usize, f32)>,
     between: Vec<[f32; TAPS]>,
+    /// The same for the fine frames, without what is too high for the output
+    /// at the full pace.
+    lowered: Vec<[f32; TAPS]>,
 }
 
 impl Pace {
@@ -72,9 +81,14 @@ impl Pace {
             is_held: false,
             heard: 1.0,
             kept: vec![[0.0; 2]; TAPS + block],
+            fine: vec![[0.0; 2]; FINER * (TAPS + block)],
+            without_fine: TAPS,
             places: Vec::with_capacity(MOST),
             between: (0..=STEPS)
-                .map(|i| weights(i as f64 / STEPS as f64))
+                .map(|i| weights(i as f64 / STEPS as f64, 1.0))
+                .collect(),
+            lowered: (0..=STEPS)
+                .map(|i| weights(i as f64 / STEPS as f64, 1.0 / FINER as f64))
                 .collect(),
         }
     }
@@ -99,6 +113,8 @@ impl Pace {
     /// As if nothing had been played yet.
     pub fn forget(&mut self) {
         self.kept.fill([0.0; 2]);
+        self.fine.fill([0.0; 2]);
+        self.without_fine = TAPS;
     }
 
     /// How many of `left` frames come next, and how many of the world's have
@@ -126,29 +142,46 @@ impl Pace {
         (0..count).map(|_| glide.step()).sum()
     }
 
-    /// Plays the frames planned last, with the world's `new` ones.
-    pub fn play(&mut self, new: &[[f32; 2]], out: &mut [[f32; 2]]) {
+    /// Plays the frames planned last, with the world's `new` ones and
+    /// [`FINER`] times as many `fine` ones, or none of those.
+    pub fn play(&mut self, new: &[[f32; 2]], fine: &[[f32; 2]], out: &mut [[f32; 2]]) {
         const FADE: f32 = 1.0 / (0.01 * OUTPUT_RATE as f32);
         self.kept[TAPS..TAPS + new.len()].copy_from_slice(new);
+        self.without_fine = if fine.is_empty() {
+            self.without_fine.saturating_add(new.len())
+        } else {
+            0
+        };
+        let has_fine = self.without_fine < TAPS + new.len();
+        if has_fine {
+            let room = &mut self.fine[FINER * TAPS..FINER * (TAPS + new.len())];
+            if fine.is_empty() {
+                room.fill([0.0; 2]);
+            } else {
+                room.copy_from_slice(fine);
+            }
+        }
+        // At 1 / FINER of the full pace all that is in them can be heard.
+        let lowered = 1.0 - (1.0 / self.glide.now - 1.0).clamp(0.0, 1.0);
         for (out, &(at, part)) in out.iter_mut().zip(&self.places) {
             *out = if part == 0.0 {
                 self.kept[at]
             } else {
-                let near = &self.kept[at + 1 - TAPS / 2..=at + TAPS / 2];
-                let step = part * STEPS as f32;
-                let (row, on) = (step as usize, step.fract());
-                let mut sum = [0.0f32; 2];
-                for ((x, a), b) in near
-                    .iter()
-                    .zip(&self.between[row])
-                    .zip(&self.between[(row + 1).min(STEPS)])
-                {
-                    let weight = a + on * (b - a);
-                    sum[0] += weight * x[0];
-                    sum[1] += weight * x[1];
-                }
-                sum
+                weighed(&self.kept, at, part, &self.between)
             };
+            if has_fine {
+                let place = part * FINER as f32;
+                let (at, part) = (FINER * at + place as usize, place.fract());
+                let mut add = |share: f32, table| {
+                    if share > 0.0 {
+                        let x = weighed(&self.fine, at, part, table);
+                        out[0] += share * x[0];
+                        out[1] += share * x[1];
+                    }
+                };
+                add(1.0 - lowered, &self.between);
+                add(lowered, &self.lowered);
+            }
             if self.is_held || self.heard < 1.0 {
                 let step = if self.is_held { -FADE } else { FADE };
                 self.heard = (self.heard + step).clamp(0.0, 1.0);
@@ -156,12 +189,34 @@ impl Pace {
             }
         }
         self.kept.copy_within(new.len()..new.len() + TAPS, 0);
+        if has_fine {
+            (self.fine).copy_within(FINER * new.len()..FINER * (new.len() + TAPS), 0);
+        }
     }
 }
 
+/// The value at `part` of the way from the frame `at` to the next.
+fn weighed(kept: &[[f32; 2]], at: usize, part: f32, table: &[[f32; TAPS]]) -> [f32; 2] {
+    let near = &kept[at + 1 - TAPS / 2..=at + TAPS / 2];
+    let step = part * STEPS as f32;
+    let (row, on) = (step as usize, step.fract());
+    let mut sum = [0.0f32; 2];
+    for ((x, a), b) in near
+        .iter()
+        .zip(&table[row])
+        .zip(&table[(row + 1).min(STEPS)])
+    {
+        let weight = a + on * (b - a);
+        sum[0] += weight * x[0];
+        sum[1] += weight * x[1];
+    }
+    sum
+}
+
 /// What gives a wave's value at `part` of the way between the middle two of
-/// [`TAPS`] frames: a windowed sinc.
-fn weights(part: f64) -> [f32; TAPS] {
+/// [`TAPS`] frames: a windowed sinc. Only what is below `highest` of all that
+/// the frames can hold gets through.
+fn weights(part: f64, highest: f64) -> [f32; TAPS] {
     use std::f64::consts::PI;
     let weights: [f64; TAPS] = std::array::from_fn(|i| {
         let away = part - (i as f64 - (TAPS / 2 - 1) as f64);
@@ -169,7 +224,7 @@ fn weights(part: f64) -> [f32; TAPS] {
             return 1.0;
         }
         let window = (PI * away / (TAPS + 1) as f64).cos().powi(2);
-        (PI * away).sin() / (PI * away) * window
+        (PI * highest * away).sin() / (PI * highest * away) * window
     });
     let sum: f64 = weights.iter().sum();
     weights.map(|w| (w / sum) as f32)
@@ -197,7 +252,7 @@ mod tests {
             let world: Vec<[f32; 2]> = (made..made + new)
                 .map(|i| [(std::f32::consts::TAU * hz * (i as f32 / rate).fract()).sin(); 2])
                 .collect();
-            slowed.play(&world, &mut out[done..done + count]);
+            slowed.play(&world, &[], &mut out[done..done + count]);
             made += new;
             done += count;
         }

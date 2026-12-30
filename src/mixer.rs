@@ -12,7 +12,7 @@ use crate::acoustics::{Vec3, dot};
 use crate::air;
 use crate::ears::Ears;
 use crate::head::{self, EachEar};
-use crate::pace::Pace;
+use crate::pace::{FINER, Pace};
 use crate::room::{RINGS_AFTER, Room};
 
 /// Frames a second played; waves are kept at twice this.
@@ -226,6 +226,8 @@ pub struct Playing {
     loud: f32,
     /// The world's pace when it arrived, once it has.
     pace: Option<f32>,
+    /// Whether it goes into the finer frames, and is fitted to them.
+    is_fine: bool,
 }
 
 impl Playing {
@@ -240,21 +242,30 @@ impl Playing {
 
     /// It comes in at `pace` to a head turned to have `right` there: when that is
     /// not what it was thought to, it is another head to it.
-    fn arrive(&mut self, pace: f32, right: Option<Vec3>, crossover: &Crossover) {
+    fn arrive(&mut self, pace: f32, right: Option<Vec3>) {
         const ALIKE: f32 = 1.1;
         const TURNED: f32 = 0.02;
         self.pace = Some(pace);
-        if let Destination::Head {
-            from,
-            gains,
-            pace: thought,
-        } = self.voice.into
-        {
-            let side = from.for_head(right).side;
-            let is_alike = pace <= ALIKE * thought && thought <= ALIKE * pace;
-            if !is_alike || (side - from.side).abs() > TURNED {
-                self.ears = fitted(crossover, head::ears(side, gains, pace));
+        let is_fine = pace < SLOW;
+        match self.voice.into {
+            Destination::Head {
+                from,
+                gains,
+                pace: thought,
+            } => {
+                let side = from.for_head(right).side;
+                let is_alike = pace <= ALIKE * thought && thought <= ALIKE * pace;
+                let is_turned = (side - from.side).abs() > TURNED;
+                if !is_alike || is_turned || is_fine != self.is_fine {
+                    self.ears = fitted(crossover(is_fine), head::ears(side, gains, pace));
+                }
+                self.is_fine = is_fine;
             }
+            Destination::Ears(ears) if is_fine => {
+                self.ears = fitted(&FINE, ears);
+                self.is_fine = true;
+            }
+            Destination::Ears(_) | Destination::Place(_) | Destination::Beyond { .. } => {}
         }
     }
 
@@ -270,6 +281,15 @@ impl Playing {
 
 static OURS: LazyLock<Crossover> = LazyLock::new(|| Crossover::at(f64::from(OUTPUT_RATE)));
 
+static FINE: LazyLock<Crossover> =
+    LazyLock::new(|| Crossover::at(FINER as f64 * f64::from(OUTPUT_RATE)));
+/// Below this pace a wave holds enough that the world's frames cannot.
+const SLOW: f32 = 0.7;
+
+fn crossover(is_fine: bool) -> &'static Crossover {
+    if is_fine { &FINE } else { &OURS }
+}
+
 fn fitted(crossover: &Crossover, ears: EachEar) -> EachEar {
     ears.map(|(late, gains)| (late, crossover.fit(gains)))
 }
@@ -278,7 +298,11 @@ impl From<Voice> for Playing {
     fn from(mut voice: Voice) -> Self {
         let crossover = &*OURS;
         let loud = voice.wave.peak * voice.into.loud();
-        let ears = fitted(crossover, voice.into.ears().unwrap_or_default());
+        let is_fine = matches!(voice.into, Destination::Head { pace, .. } if pace < SLOW);
+        let ears = fitted(
+            self::crossover(is_fine),
+            voice.into.ears().unwrap_or_default(),
+        );
         match &mut voice.into {
             Destination::Ears(_) | Destination::Head { .. } => {}
             Destination::Place(gains) | Destination::Beyond { gains, .. } => {
@@ -288,6 +312,7 @@ impl From<Voice> for Playing {
         Self {
             loud,
             pace: None,
+            is_fine,
             voice,
             ears,
             bands: [Bands::default(); 2],
@@ -331,6 +356,10 @@ pub struct Mixer {
     /// Which way the listener's right is, once it was told.
     right: Option<Vec3>,
     world: Vec<[f32; 2]>,
+    /// What comes in while the world runs slowly, [`FINER`] frames for each of
+    /// the world's: heard so low, all that its waves hold is within hearing.
+    fine: Vec<[f32; 2]>,
+    fine_crossover: Crossover,
     pace: Pace,
     /// Frames since the world stood still.
     still: usize,
@@ -363,6 +392,8 @@ impl Mixer {
             send: vec![0.0; BLOCK],
             right: None,
             world: vec![[0.0; 2]; BLOCK],
+            fine: vec![[0.0; 2]; FINER * BLOCK],
+            fine_crossover: *FINE,
             pace: Pace::new(BLOCK),
             still: 0,
             ears: Some(Ears::new()),
@@ -458,7 +489,7 @@ impl Mixer {
             self.discard(Spent::Wave(faintest.voice.wave));
         }
         for new in self.playing.iter_mut().filter(|p| p.pace.is_none()) {
-            new.arrive(self.pace.now(), self.right, &self.crossover);
+            new.arrive(self.pace.now(), self.right);
         }
     }
 
@@ -526,6 +557,7 @@ impl Mixer {
 
     pub fn render(&mut self, mut out: &mut [[f32; 2]]) {
         let mut world = std::mem::take(&mut self.world);
+        let mut fine = std::mem::take(&mut self.fine);
         while !out.is_empty() {
             let is_still = self.pace.stands_still();
             let (count, new) = if is_still {
@@ -542,8 +574,10 @@ impl Mixer {
                 self.still = self.still.saturating_add(count);
             } else {
                 self.still = 0;
-                self.make(&mut world[..new]);
-                self.pace.play(&world[..new], block);
+                let fine = &mut fine[..FINER * new];
+                let has_fine = self.make(&mut world[..new], fine);
+                let fine = if has_fine { &*fine } else { &[] };
+                self.pace.play(&world[..new], fine, block);
             }
             if let Some(ears) = self.ears.as_mut().filter(|_| !rests) {
                 ears.set_pace(self.pace.now());
@@ -552,15 +586,26 @@ impl Mixer {
             out = rest;
         }
         self.world = world;
+        self.fine = fine;
     }
 
-    /// The next frames of the world, as many as `block` holds.
-    fn make(&mut self, block: &mut [[f32; 2]]) {
+    /// The next frames of the world, as many as `block` holds, and whether there
+    /// is anything in the `fine` ones.
+    fn make(&mut self, block: &mut [[f32; 2]], fine: &mut [[f32; 2]]) -> bool {
+        let mut has_fine = false;
         if !block.is_empty() {
             block.fill([0.0; 2]);
             self.send[..block.len()].fill(0.0);
             self.take_up(self.now + block.len() as u64);
+            has_fine = self.playing.iter().any(|p| p.is_fine);
+            if has_fine {
+                fine.fill([0.0; 2]);
+            }
             for playing in &mut self.playing {
+                if playing.is_fine {
+                    playing.add_finely(self.now, &self.fine_crossover, fine);
+                    continue;
+                }
                 let mut send: &mut [f32] = &mut self.send;
                 if let Destination::Beyond { place, out, .. } = playing.voice.into {
                     let newest = self.beyond.iter_mut().rev().find(|b| b.number == place);
@@ -594,6 +639,7 @@ impl Mixer {
             self.let_go();
             self.now = end;
         }
+        has_fine
     }
 }
 
@@ -629,6 +675,46 @@ impl Playing {
                 });
             }
         }
+    }
+}
+
+impl Playing {
+    /// What comes to the ears, into [`FINER`] frames for each of the world's.
+    fn add_finely(&mut self, now: u64, crossover: &Crossover, fine: &mut [[f32; 2]]) {
+        const { assert!(FINER as f32 == PER_FRAME) }
+        let begin = (now as f64 - self.voice.at) as f32 * PER_FRAME;
+        let pace = self.pace.unwrap_or(1.0);
+        for (ear, (late, gains)) in self.ears.into_iter().enumerate() {
+            let begin = begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
+            read_all(&self.voice.wave, begin, fine.len(), |i, x| {
+                fine[i][ear] += crossover.weigh(&mut self.bands[ear], x, gains);
+            });
+        }
+    }
+}
+
+/// Hands `count` samples of `wave` from `begin` on to `each`; between two of
+/// them it goes by the curve through the nearest four.
+fn read_all(wave: &[f32], begin: f32, count: usize, mut each: impl FnMut(usize, f32)) {
+    let whole = begin.floor();
+    let t = begin - whole;
+    let first = whole as i64 - 1;
+    if first + count as i64 + 4 < 0 || first > wave.len() as i64 {
+        return;
+    }
+    let at = |i: i64| {
+        let i = usize::try_from(i).ok();
+        i.and_then(|i| wave.get(i)).copied().unwrap_or(0.0)
+    };
+    let taps = [
+        -t * (t - 1.0) * (t - 2.0) / 6.0,
+        (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0,
+        -(t + 1.0) * t * (t - 2.0) / 2.0,
+        (t + 1.0) * t * (t - 1.0) / 6.0,
+    ];
+    for i in 0..count {
+        let k = first + i as i64;
+        each(i, (0..4).map(|n| taps[n] * at(k + n as i64)).sum());
     }
 }
 
@@ -1396,6 +1482,38 @@ mod tests {
         assert!(mixer.is_silent());
         mixer.render(&mut out);
         assert!(out.iter().flatten().all(|x| *x == 0.0));
+    }
+
+    /// At a fifth of the pace 30 kHz in the air is a tone of 6 kHz, and
+    /// nothing else.
+    #[test]
+    fn in_slow_motion_all_that_a_wave_holds_is_heard() {
+        const PACE: f32 = 0.2;
+        const SPAN: usize = 24_000;
+        let heard = |world_hz: f32, hz: f32| {
+            let turn = std::f32::consts::TAU * world_hz / (PER_FRAME * OUTPUT_RATE as f32);
+            let wave: Vec<f32> = (0..48_000).map(|i| (turn * i as f32).sin()).collect();
+            let mut mixer = Mixer::microphone();
+            mixer.set_pace(PACE);
+            mixer.render(&mut vec![[0.0; 2]; 9_600]);
+            mixer.play(plain(wave, mixer.now() as f64, 1.0));
+            let mut out = vec![[0.0f32; 2]; 9_600 + SPAN];
+            mixer.render(&mut out);
+            let turn = std::f64::consts::TAU * f64::from(hz) / f64::from(OUTPUT_RATE);
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, x) in out[9_600..].iter().enumerate() {
+                let (sin, cos) = (turn * i as f64).sin_cos();
+                re += f64::from(x[0]) * cos;
+                im += f64::from(x[0]) * sin;
+            }
+            20.0 * (re.hypot(im) * 2.0 / SPAN as f64).log10()
+        };
+        for hz in [1_000.0, 10_000.0, 20_000.0, 30_000.0] {
+            let level = heard(hz, PACE * hz);
+            assert!(level.abs() < 2.5, "{hz} Hz comes out at {level} dB");
+        }
+        let folded = heard(30_000.0, PACE * 18_000.0);
+        assert!(folded < -50.0, "{folded} dB");
     }
 
     #[test]
