@@ -394,7 +394,7 @@ impl View {
     }
 
     /// What a ray meets next and how far off.
-    fn next(&self, at: Vec3, way: Vec3) -> Option<(f32, &Plane)> {
+    pub fn next(&self, at: Vec3, way: Vec3) -> Option<(f32, &Plane)> {
         let mut found: Option<(f32, &Plane)> = None;
         for (i, plane) in self.planes.iter().enumerate() {
             let closing = -dot(way, plane.normal);

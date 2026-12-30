@@ -179,9 +179,7 @@ impl Round {
 
 /// The bullet's shock as a source of the place's ringing, along its way.
 struct Flight {
-    /// How far it flies in the place, and how much later the shock sets out a
-    /// metre on, s.
-    long: f32,
+    /// How much later the shock sets out a metre on, s.
     slowness: f32,
     aim: Vec3,
     /// From the gun to who hears it, s.
@@ -189,27 +187,20 @@ struct Flight {
     /// Whether the blast comes before all else: the bullet goes away, and what
     /// it leaves behind rings after the shot has been heard.
     blast_first: bool,
-    /// Of the way, by [`room::KNOTS`], what the place rings of as the rays have
-    /// it, and how sure that is.
+    /// The metres of the way that the place rings of by [`room::KNOTS`].
     seen: [f32; room::KNOTS.len()],
     /// What [`Self::sent`] is on average over all ways, before it is told against
     /// that.
     sent: f32,
-    sure: f32,
 }
 
 impl Flight {
     fn of(shot: &Shot, site: &Site, heard_from: Vec3) -> Self {
-        /// In a place this small it goes everywhere at once; in one so much
-        /// longer the rays tell where, m.
-        const SMALL: f32 = 6.0;
-        const LONG: f32 = 14.0;
         let long = (shot.range)
-            .min(site.around.clear(shot.aim))
+            .min(site.clear(shot.muzzle, shot.aim))
             .min(shockwave::falls_silent(shot.round.velocity) as f32);
         let off = length(sub(shot.muzzle, heard_from)) / air::SOUND_SPEED as f32;
         let mut flight = Self {
-            long,
             slowness: (1.0 / shot.round.velocity) as f32,
             aim: shot.aim,
             off,
@@ -217,15 +208,12 @@ impl Flight {
                 && dot(sub(shot.muzzle, heard_from), shot.aim) >= 0.0,
             seen: [0.0; room::KNOTS.len()],
             sent: 1.0,
-            sure: ((long - SMALL) / (LONG - SMALL)).clamp(0.0, 1.0),
         };
         flight.sent = set_out_towards(Room::ALIKE, |way| flight.sent(way).sqrt());
-        if flight.sure > 0.0 {
-            let from = sub(shot.muzzle, heard_from);
-            flight.seen = (site.map).along_a_line(from, shot.aim, long, flight.slowness, |way| {
-                flight.sent(way)
-            });
-        }
+        let from = sub(shot.muzzle, heard_from);
+        flight.seen = (site.map).along_a_line(from, shot.aim, long, flight.slowness, |way| {
+            flight.sent(way)
+        });
         flight
     }
 
@@ -238,29 +226,28 @@ impl Flight {
         (-0.5 * ((dot(way, self.aim) - steep) / WIDE).powi(2)).exp() / self.sent
     }
 
-    /// The metres of it that the place rings of `after` seconds after the shot,
-    /// where what is heard then set out by the shares `set_out`.
-    fn rings(&self, after: f32, set_out: [f32; WAYS.len()]) -> f32 {
-        let sound = air::SOUND_SPEED as f32;
-        let arrived = (after - self.off).max(0.0) * sound / (1.0 + sound * self.slowness);
-        let leaning = |way: Vec3| self.sent(way).sqrt();
-        let near = self.long.min(arrived) * set_out_towards(set_out, leaning);
+    /// The metres of it that the place rings of `after` seconds after the shot.
+    fn rings(&self, after: f32) -> f32 {
         let next = room::KNOTS.partition_point(|t| *t < after);
-        if next == 0 {
-            return near;
-        }
-        let (before, then) = (next - 1, next.min(room::KNOTS.len() - 1));
-        let (was, will) = (self.seen[before], self.seen[then]);
-        let sets_in = self.blast_first && was <= f32::EPSILON;
+        let then = next.min(room::KNOTS.len() - 1);
+        let (before, was) = match next.checked_sub(1) {
+            Some(before) => (room::KNOTS[before], self.seen[before]),
+            None => (0.0, 0.0),
+        };
+        let sets_in = was <= f32::EPSILON;
         let start = if sets_in {
-            room::KNOTS[before].max(self.off)
+            before.max(self.off)
         } else {
-            room::KNOTS[before]
+            before
         };
         let gap = (room::KNOTS[then] - start).max(1e-3);
         let part = ((after - start) / gap).clamp(0.0, 1.0);
-        let part = if sets_in { part * part } else { part };
-        near + self.sure * (was + part * (will - was) - near)
+        let part = if sets_in && self.blast_first {
+            part * part
+        } else {
+            part
+        };
+        was + part * (self.seen[then] - was)
     }
 }
 
@@ -344,11 +331,10 @@ fn ring_of_bullet<'a>(
     waves: impl Iterator<Item = &'a Flown> + Clone,
     hear: &mut dyn FnMut(&Flown, f32, [f32; 3], bool),
 ) {
-    let strength = |after: f32, set_out| trail.counts * flight.rings(after, set_out);
-    let tail = ring_early(site, there, waves, strength, hear);
+    let strength = |after: f32| trail.counts * flight.rings(after);
+    let tail = ring_early(site, there, waves, |after, _| strength(after), hear);
     let late = &trail.thrown.smeared[site.scattered()][0];
-    let set_out = site.room.set_out_late();
-    let mut before = strength(tail.rings(), set_out);
+    let mut before = strength(tail.rings());
     hear(
         late,
         tail.sent,
@@ -358,7 +344,7 @@ fn ring_of_bullet<'a>(
     let mut since = tail.rings();
     // Off other walls each time: the same wave again would be heard as one.
     for (knot, wave) in room::KNOTS.into_iter().zip(&trail.thrown.spread) {
-        let by_then = strength(knot, set_out);
+        let by_then = strength(knot);
         if knot > since && by_then > before {
             // The shortest lines give back early what they are given: before the
             // blast there must be nothing.
@@ -491,6 +477,12 @@ impl Site {
 }
 
 impl Site {
+    /// How far it is clear from somewhere in the place.
+    fn clear(&self, from: Vec3, way: Vec3) -> f32 {
+        let met = self.view.next(sub(from, self.view.middle), way);
+        met.map_or(REACH, |(distance, _)| distance)
+    }
+
     /// The front that `gate` is in, for sound that sets out `from` somewhere in
     /// the place.
     fn front(&self, gate: Vec3, from: Vec3) -> Option<Front<'_>> {
