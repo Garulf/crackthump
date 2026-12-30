@@ -434,7 +434,11 @@ fn muzzle_pressure() -> Part {
     let tuned = calibrate(&lot);
     Part {
         heading: "Pressure behind an M855 bullet as it leaves, MPa",
-        source: measured::CUT_INCH_BY_INCH.into(),
+        source: format!(
+            "{}\n  given: its speed from 20 inches; the readings are raised by {:.0} %, as such a gauge reads low",
+            measured::CUT_INCH_BY_INCH,
+            100.0 * (measured::GAUGE_READS_LOW - 1.0)
+        ),
         checks: measured::M855_INCH_BY_INCH
             .iter()
             .map(|(inches, psi, _, _)| {
@@ -704,7 +708,8 @@ fn air_played() -> Part {
     }
     Part {
         heading: "What the air takes of each octave of a blast as played, dB",
-        source: "exact: ISO 9613-1 at that pitch".into(),
+        source: "not a measurement: our own ISO 9613-1 figure, to test the filters that play it"
+            .into(),
         checks,
     }
 }
@@ -722,7 +727,7 @@ fn ageing_steps() -> Part {
     let at = |metres: f64| peak_db(&blast::travel(&shot.wave, 1.0, metres));
     Part {
         heading: "Peak of a 5.56 blast played from the nearest kept distance, dB",
-        source: "exact: the same blast aged to that very distance".into(),
+        source: "not a measurement: our own blast aged to that very distance".into(),
         checks: [2.8, 11.0, 45.0, 90.0, 360.0]
             .into_iter()
             .map(|metres| Check {
@@ -833,7 +838,10 @@ fn walls() -> Part {
     }
     Part {
         heading: "What a wall takes with the leaks of a real building, dB",
-        source: format!("{}, table 5.2", measured::WALLS),
+        source: format!(
+            "{}, table 5.2\n  given: the leaks, which we added to the sealed walls measured there",
+            measured::WALLS
+        ),
         checks,
     }
 }

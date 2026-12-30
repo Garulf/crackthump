@@ -80,7 +80,8 @@ Apple M1. `cargo test --release -- --ignored --nocapture` measures it on your ma
 ## Is it accurate?
 
 `cargo run --release --example accuracy` holds the simulation against published measurements and exact solutions, and
-prints the source of each. 361 of 380 comparisons are within their limits. It exits with an error because of the
+prints the source of each. 361 of 380 comparisons are within their limits. In 23 of the 380 the reference is my own
+formula, to test what the player makes of it, and the tool says so. It exits with an error because of the
 other 19, which I left in rather than widen the limits:
 
 - Revolvers and .45 pistols come out 3 to 5 dB too quiet to the side and rear. The gap between a revolver's
