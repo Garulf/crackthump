@@ -38,7 +38,8 @@ pub fn crack(
     if cartridge.bullet_length == 0.0 {
         return None;
     }
-    let aside = aside.max(0.3);
+    /// Closer to the path than this a far-field shock says nothing, m.
+    const NEAREST: f64 = 0.3;
     let speed_at = |s: f64| velocity * (-SPEED_LOST_PER_M * s).exp();
     let mut made_at = along;
     let mut mach = 0.0;
@@ -54,13 +55,14 @@ pub fn crack(
     }
     let cone = mach * mach - 1.0;
     let (d, l) = (cartridge.bore, cartridge.bullet_length);
+    let far = aside.max(NEAREST);
     Some(Crack {
         made_at,
         made_after: ((SPEED_LOST_PER_M * made_at).exp() - 1.0) / (SPEED_LOST_PER_M * velocity),
         distance: aside.hypot(along - made_at),
         peak: 1.075 * SHAPE * air::PRESSURE_PA * cone.powf(0.125) * d
-            / (aside.powf(0.75) * l.powf(0.25)),
-        duration: 3.684 * SHAPE * mach * aside.powf(0.25) * d
+            / (far.powf(0.75) * l.powf(0.25)),
+        duration: 3.684 * SHAPE * mach * far.powf(0.25) * d
             / (air::SOUND_SPEED * cone.powf(0.375) * l.powf(0.25)),
     })
 }
@@ -101,6 +103,14 @@ mod tests {
         assert!(crack(&cartridge::ACP45, 259.0, 50.0, 5.0, 500.0).is_none());
         assert!(crack(&cartridge::NATO556, 880.0, -1.0, 0.5, 500.0).is_none());
         assert!(crack(&cartridge::GAUGE12, 380.0, 50.0, 5.0, 500.0).is_none());
+    }
+
+    /// The cone of a 375 m/s bullet leaves 4 parts in 10 of its way aside.
+    #[test]
+    fn a_bullet_that_just_misses_cracks() {
+        let c = crack(&cartridge::LUGER9, 375.0, 0.5, 0.1, 500.0).unwrap();
+        assert!((c.made_at - 0.255).abs() < 0.01, "{c:?}");
+        assert!((c.distance - 0.264).abs() < 0.01, "{c:?}");
     }
 
     #[test]
