@@ -119,6 +119,8 @@ struct Bit {
     at: [f32; 2],
     way: Vec3,
     energy: f32,
+    /// Whether it has met walls enough to count in [`Room::early`].
+    rings: bool,
 }
 
 impl Spread {
@@ -205,23 +207,31 @@ impl Spread {
             let off = (bit.at[0] - x).powi(2) + (bit.at[1] - y).powi(2);
             (1.0 - off / (2.0 * within * within)).max(0.0)
         };
-        let (mut here, mut far) = (0.0, 0.0);
+        // Of all of it, and of what rings.
+        let (mut here, mut far) = ([0.0; 2], [0.0; 2]);
         for bit in &self.0[knot] {
-            here += near(bit, 0.0, 0.0) * bit.energy;
+            let count = |sums: &mut [f32; 2], energy: f32| {
+                sums[0] += energy;
+                sums[1] += if bit.rings { energy } else { 0.0 };
+            };
+            count(&mut here, near(bit, 0.0, 0.0) * bit.energy);
             let part = near(bit, there[0], there[1]);
             if part > 0.0 {
-                far += part * bit.energy * lean(bit.way.map(|x| -x)).powi(2);
+                let lean = lean(bit.way.map(|x| -x)).powi(2);
+                count(&mut far, part * bit.energy * lean);
             }
         }
-        if here > 0.0 {
-            (far / here).max(LEAST)
-        } else {
-            1.0
+        if here[0] <= 0.0 {
+            return 1.0;
         }
+        // What has not met a wall yet, dense as it is by the gun, makes nothing
+        // ring more.
+        let rings = if here[1] > 0.0 { far[1] / here[1] } else { 1.0 };
+        (far[0] / here[0]).min(rings.max(1.0)).max(LEAST)
     }
 
     /// Notes where a ray is at each knot on its way from one wall to the next.
-    fn note(&mut self, ray: &Ray, distance: f32) {
+    fn note(&mut self, ray: &Ray, distance: f32, rings: bool) {
         for (bits, knot) in self.0.iter_mut().zip(KNOTS) {
             let on = knot * air::SOUND_SPEED as f32 - ray.flown;
             if (0.0..distance).contains(&on) {
@@ -231,6 +241,7 @@ impl Spread {
                     at: [x, y],
                     way: ray.way,
                     energy,
+                    rings,
                 });
             }
         }
@@ -632,7 +643,7 @@ fn follow(
             heard.pass(&ray, distance);
         }
         if let Some(spread) = &mut spread {
-            spread.note(&ray, distance);
+            spread.note(&ray, distance, bounces >= 2);
         }
         let Some((_, plane)) = next else { break };
         ray.flown += distance;

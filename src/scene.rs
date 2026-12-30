@@ -2576,6 +2576,18 @@ mod tests {
         assert!(beside.is_none());
     }
 
+    /// The shot itself passes by 10 m off, dense as it is, when little has come
+    /// back to the listener yet: that rings nowhere.
+    #[test]
+    fn what_has_not_met_a_wall_yet_makes_nothing_ring_more() {
+        let walls = [Some(4.0), None, None, None, None, Some(1.6)];
+        let yard = boxed([0.0; 3], walls, Material::Concrete, Material::Asphalt);
+        let (part, sure) = (Site::new(yard).spread)
+            .at([0.0, 10.0, 0.0], 0.03, |_| 1.0)
+            .unwrap();
+        assert!(sure == 1.0 && part <= 1.0, "{part}");
+    }
+
     /// The player steps out of an alley, the camera is still in it: what they
     /// fire goes off into the open, whether or not its mouth counts as a door.
     #[test]
