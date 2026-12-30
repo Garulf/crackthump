@@ -357,7 +357,7 @@ impl View {
     /// Straight above or below, every flutter between floor and ceiling would
     /// come right back.
     fn beside(&self, index: usize) -> Vec3 {
-        const FARTHEST: f32 = 2.5;
+        const FARTHEST: f32 = 1.7;
         const OF_THE_WAY: f32 = 0.6;
         let (ray, met) = self.rays[DIRECTIONS + index % (self.rays.len() - DIRECTIONS)];
         let room = met.map_or(FARTHEST, |plane| {

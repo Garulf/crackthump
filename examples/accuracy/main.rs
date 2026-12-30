@@ -1226,6 +1226,11 @@ fn through_a_town() -> Part {
             let typical = mean(&mut walked.iter().map(|s| off(s).abs()));
             check("off at a step", typical, 0.0, 4.0);
             check("changes from step to step", change(0), change(1), 1.0);
+            // Of two steps next to each other, how much more one is off.
+            let jump = (walked.windows(2))
+                .map(|s| (off(&s[1]) - off(&s[0])).abs())
+                .fold(0.0, f64::max);
+            check("jumps at most", jump, 0.0, 6.0);
         }
     }
     Part {
