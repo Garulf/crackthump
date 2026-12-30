@@ -3,7 +3,7 @@
 //! slower would have it. The listener's ears are not in the film: what they
 //! do comes after this.
 
-use crate::mixer::OUTPUT_RATE;
+use crate::mixer::{OUTPUT_RATE, SLOW};
 use crate::taps::Taps;
 
 /// Frames that a value between two of them is made of.
@@ -130,7 +130,8 @@ impl Pace {
     }
 
     /// How many of `left` frames come next, and how many of the world's have
-    /// to be made for them. All of those are of a fade, or none.
+    /// to be made for them. All of those are of a fade, or none, and are slower
+    /// than [`SLOW`], or none.
     pub fn plan(&mut self, left: usize) -> (usize, usize) {
         let block = self.kept.len() - TAPS;
         let count = ((block - 2) as f32 / self.glide.now.max(self.glide.wanted)) as usize;
@@ -143,12 +144,17 @@ impl Pace {
         let first = TAPS / 2 - 1;
         let mut at = first;
         for _ in 0..count {
-            let part = self.glide.part;
+            let before = self.glide;
             let step = self.glide.step();
-            self.places.push((at, part, self.glide.now));
+            let crosses = (before.now < SLOW) != (self.glide.now < SLOW);
+            if crosses && !self.places.is_empty() {
+                self.glide = before;
+                break;
+            }
+            self.places.push((at, before.part, self.glide.now));
             at += step;
         }
-        (count, at - first)
+        (self.places.len(), at - first)
     }
 
     /// For how many of the next `count` frames the world goes on.

@@ -322,7 +322,7 @@ static OURS: LazyLock<Crossover> = LazyLock::new(|| Crossover::at(f64::from(OUTP
 static FINE: LazyLock<Crossover> =
     LazyLock::new(|| Crossover::at(FINER as f64 * f64::from(OUTPUT_RATE)));
 /// Below this pace a wave holds enough that the world's frames cannot.
-const SLOW: f32 = 0.8;
+pub(crate) const SLOW: f32 = 0.8;
 
 fn crossover(is_fine: bool) -> &'static Crossover {
     if is_fine { &FINE } else { &OURS }
@@ -1410,6 +1410,38 @@ mod tests {
                     let most = if heard > 12_000.0 { 1.3 } else { 0.5 };
                     assert!(level.abs() < most, "{heard} Hz at {pace}: {level} dB");
                 }
+            }
+        }
+    }
+
+    /// Whether a wave is made finer is told when it comes: that may not hang on
+    /// how many frames are asked for at once.
+    #[test]
+    fn a_wave_that_comes_as_the_world_slows_down_is_alike_in_all_blocks() {
+        let heard = |block: usize, after: f64, paces: [f32; 2]| {
+            let mut mixer = Mixer::microphone();
+            mixer.set_pace(paces[0]);
+            mixer.render(&mut vec![[0.0; 2]; 9_600]);
+            mixer.play(Voice {
+                wave: (0..960)
+                    .map(|i| (1.9 * i as f32).sin())
+                    .collect::<Vec<f32>>()
+                    .into(),
+                at: mixer.now() as f64 + after,
+                into: Destination::Ears([(0.0, [1.0; 3]); 2]),
+            });
+            mixer.set_pace(paces[1]);
+            let mut out = vec![[0.0f32; 2]; 4_800];
+            out.chunks_mut(block).for_each(|part| mixer.render(part));
+            out
+        };
+        for paces in [[1.0, 0.2], [0.2, 1.0]] {
+            for after in (0..500).step_by(20) {
+                let of = |block| heard(block, f64::from(after), paces);
+                let (long, short) = (of(480), of(1));
+                let apart = long.iter().zip(&short).map(|(a, b)| (a[0] - b[0]).abs());
+                let apart = apart.fold(0.0, f32::max);
+                assert!(apart < 1e-3, "{after} after {paces:?}: {apart}");
             }
         }
     }
