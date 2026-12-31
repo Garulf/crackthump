@@ -921,9 +921,8 @@ static WHOLE: LazyLock<Near> = LazyLock::new(|| Taps::new(1.0));
 /// Reads it [`PER_FRAME`] samples a frame, without what would fold back.
 static HALVED: LazyLock<Near> = LazyLock::new(|| Taps::new(0.55));
 
-/// Adds to `out` the values of `wave` from the sample `begin` on, `STEP` samples
-/// apart, unless all of them are off the wave. How much of each goes from the
-/// first to the second of `share` on the way.
+/// Reads `wave` from `begin` every `STEP` samples into a cleared buffer.
+/// When the delay moves, adds two reads with opposite ramps instead.
 fn read<const STEP: usize>(
     wave: &[f32],
     begin: f32,
@@ -961,13 +960,7 @@ fn read<const STEP: usize>(
         }
     }
     let taps = taps.at(begin - whole);
-    let mut sums = [0.0f32; FINER * BLOCK];
-    let (parts, _) = sums.as_chunks_mut::<ABREAST>();
-    for (i, sums) in parts
-        .iter_mut()
-        .take(out.len().div_ceil(ABREAST))
-        .enumerate()
-    {
+    let filtered = |i: usize| {
         let mut sum = [0.0f32; ABREAST];
         for (n, tap) in taps.iter().enumerate() {
             let near = &rows[n % STEP][ABREAST * i + n / STEP..][..ABREAST];
@@ -975,11 +968,23 @@ fn read<const STEP: usize>(
                 *sum += tap * x;
             }
         }
-        *sums = sum;
-    }
-    let grows = (share[1] - share[0]) / out.len() as f32;
-    for (i, (out, sum)) in out.iter_mut().zip(sums).enumerate() {
-        *out += (share[0] + grows * i as f32) * sum;
+        sum
+    };
+    if share == [1.0; 2] {
+        let (chunks, rest) = out.as_chunks_mut::<ABREAST>();
+        for (i, chunk) in chunks.iter_mut().enumerate() {
+            *chunk = filtered(i);
+        }
+        if !rest.is_empty() {
+            rest.copy_from_slice(&filtered(chunks.len())[..rest.len()]);
+        }
+    } else {
+        let grows = (share[1] - share[0]) / out.len() as f32;
+        for (i, chunk) in out.chunks_mut(ABREAST).enumerate() {
+            for (j, (out, sum)) in chunk.iter_mut().zip(filtered(i)).enumerate() {
+                *out += (share[0] + grows * (i * ABREAST + j) as f32) * sum;
+            }
+        }
     }
     true
 }
