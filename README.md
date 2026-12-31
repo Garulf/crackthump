@@ -135,8 +135,9 @@ Every round is burnt with its own small differences in powder and pressure, so n
 ### What it costs
 
 Solving a barrel takes about 0.1 to 0.5 s, so bake a handful of rounds per gun ahead of time and pick from them.
-After that a shot takes about 0.08 ms to compose, off the audio thread. In a firefight of 232 shots, mixing took 3.2 %
-of one core of an Apple M1, and the worst 10 ms of sound took 0.4 ms. `cargo test --release -- --ignored --nocapture` measures it on your machine.
+After that a shot takes about 0.1 ms to compose, off the audio thread. In a firefight of 232 shots, mixing took 3.6 %
+of one core of an Apple M1 that was busy with other work, and the worst 10 ms of sound took 1 ms. With twenty rifles
+firing at once, 10 ms of sound takes about 0.9 ms. `cargo test --release -- --ignored --nocapture` measures it on your machine.
 
 ## Is it accurate?
 
