@@ -521,7 +521,11 @@ mod tests {
                 }),
             );
             const MASKED: usize = 7680;
-            let levels = out[DELAY + MASKED..].chunks_exact(1920).map(level_db);
+            let levels = out[DELAY + MASKED..]
+                .as_chunks::<1920>()
+                .0
+                .iter()
+                .map(|part| level_db(part));
             let swells = swells(levels, 1920.0 / RATE * pace);
             assert!(swells < 2.0, "{echo} Pa at {pace}: by {swells} dB");
         }
@@ -565,7 +569,11 @@ mod tests {
                     blast(1500.0)((i as f32 * pace) as usize) + 10f32.powf(-t) * pulse
                 }),
             );
-            let levels = out[DELAY + 7680..].chunks_exact(5760).map(level_db);
+            let levels = out[DELAY + 7680..]
+                .as_chunks::<5760>()
+                .0
+                .iter()
+                .map(|part| level_db(part));
             let swells = swells(levels, 5760.0 / RATE * pace);
             assert!(swells < 2.0, "{tone} Hz at {pace}: by {swells} dB");
         }
@@ -657,7 +665,11 @@ mod tests {
                 (0..(1.5 * dies * RATE) as usize).map(wave),
             );
             let level = |part: &[f32]| (part.iter().map(|x| x * x).sum::<f32>() / 960.0).sqrt();
-            let lasts = out.chunks_exact(960).rposition(|part| level(part) > STREET);
+            let lasts = out
+                .as_chunks::<960>()
+                .0
+                .iter()
+                .rposition(|part| level(part) > STREET);
             let lasts = (lasts.unwrap() + 1) as f32 * 0.02;
             let louder_than_70_db = dies * (40.0f32 / 0.0632).log10() / 3.0;
             assert!(
