@@ -519,8 +519,10 @@ fn at_one_corner(gun: Vec3, (a, b): (&Way, &Way), listener: Vec3) -> f32 {
         (way.beyond.into_iter())
             .chain(way.frame.into_iter().flatten())
             .map(|end| dot(sub(off(end), from), there))
-            .filter(|end| *end > NEAR)
-            .map(|end| ((end / corner - 0.8) / 0.4).clamp(0.0, 1.0))
+            .map(|end| {
+                let short = 1.0 - ((end / corner - 0.8) / 0.4).clamp(0.0, 1.0);
+                1.0 - short * (end / NEAR - 1.0).clamp(0.0, 1.0)
+            })
             .fold(1.0, f32::min)
     };
     let sideways = dot(unit(off(a.bend)), unit(off(b.bend)));
@@ -669,6 +671,25 @@ mod tests {
             assert_eq!(unit(odd), [0.0, 0.0, 1.0], "{odd:?}");
         }
         assert_eq!(unit([0.0, -4.0, 0.0]), [0.0, -1.0, 0.0]);
+    }
+
+    /// The end of one of two edges comes out from the bend to the corner and on.
+    #[test]
+    fn a_corner_comes_and_goes_little_by_little() {
+        let beside = Way::by([1.0, 0.0, 0.0]);
+        let shared = |centimetres: i32| {
+            let end = [0.01 * centimetres as f32, 0.0, 1.0];
+            let over = Way {
+                frame: [Some(end), None],
+                ..Way::by([0.0, 0.0, 1.0])
+            };
+            at_one_corner([0.0, -5.0, 0.0], (&over, &beside), [0.0, 5.0, 0.0])
+        };
+        assert_eq!([50, 130].map(shared), [0.0, 1.0]);
+        for at in -20..150 {
+            let step = (shared(at + 1) - shared(at)).abs();
+            assert!(step < 0.25, "{step} at {at} cm");
+        }
     }
 
     /// Against the Fresnel integral over both openings at once, over that over

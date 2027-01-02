@@ -310,6 +310,11 @@ impl Search {
         self.step != Step::Front
     }
 
+    /// Whether the gun is in sight, by a look from where the two are now.
+    pub fn is_in_sight(&self) -> bool {
+        self.begun() && !matches!(self.found(), None | Some(Between::Wall { .. }))
+    }
+
     /// What is known so far; nothing before the first step.
     pub fn found(&self) -> Option<Between> {
         if self.step == Step::Front {
@@ -1086,8 +1091,9 @@ impl Search {
         let back = look.look(self.gun, self.listener, Some(self.gun))?;
         self.front = Some(Front::between(back.unwrap_or(front), front));
         if !self.all
-            && let Some(Between::Wall { around, .. }) = self.before
+            && let Some(Between::Wall { around, other, .. }) = self.before
             && self.still_leads(look, around)?
+            && self.still_leads(look, other)?
         {
             return Ok(Step::Done);
         }
@@ -1095,7 +1101,7 @@ impl Search {
         Ok(Step::Over(0))
     }
 
-    /// Whether the way round that was found last is still free: a little beside the
+    /// Whether a way round that was found last is still free: a little beside the
     /// corner, which itself hides as they move.
     fn still_leads<L: Look>(&self, look: &mut L, way: Option<Way>) -> Result<bool, L::Error> {
         const BESIDE: f32 = 0.3;
@@ -2972,10 +2978,58 @@ mod tests {
         let before = plan.rays;
         search.again(gun, listener, false);
         assert!(by_the_gap(plan.search(&mut search)));
-        assert!(plan.rays - before <= 4 + LEVEL, "{}", plan.rays - before);
+        assert!(plan.rays - before <= 6 + LEVEL, "{}", plan.rays - before);
         plan.walls.push([0.0, 0.0, 1.0, 0.0]);
         search.again(gun, listener, false);
         assert!(!by_the_gap(plan.search(&mut search)));
+    }
+
+    /// A van stops beside the car that they shoot over.
+    #[test]
+    fn a_second_way_that_has_closed_is_not_taken_again() {
+        let mut plan = Plan {
+            window: None,
+            walls: vec![],
+            blocks: vec![[[-2.3, 2.3], [-0.5, 0.5], [-9.0, 1.45]]],
+            high: 0.0,
+            rays: 0,
+        };
+        let (gun, listener) = ([0.3, 3.0, 0.9], [1.8, -6.0, 1.6]);
+        let mut search = Search::new(gun, listener);
+        let round_the_end = |between: Between| match between {
+            Between::Wall { around, other, .. } => {
+                assert!(around.is_some_and(|way| way.bend[2] > 1.4), "{around:?}");
+                other.is_some_and(|way| (2.0..2.8).contains(&way.bend[0]) && way.bend[2] < 1.4)
+            }
+            _ => panic!("{between:?}"),
+        };
+        assert!(round_the_end(plan.search(&mut search)));
+        search.again(gun, listener, false);
+        assert!(round_the_end(plan.search(&mut search)));
+        plan.blocks.push([[2.3, 7.0], [-1.0, 1.0], [-9.0, 2.5]]);
+        search.again(gun, listener, false);
+        assert!(!round_the_end(plan.search(&mut search)));
+    }
+
+    /// What was seen from the last place says nothing of a car that came since.
+    #[test]
+    fn a_gun_is_in_sight_only_after_a_look() {
+        let mut plan = Plan {
+            window: None,
+            walls: vec![],
+            blocks: vec![],
+            high: 0.0,
+            rays: 0,
+        };
+        let (gun, listener) = ([0.0, 9.0, 0.0], [0.0; 3]);
+        let mut search = Search::new(gun, listener);
+        plan.search(&mut search);
+        assert!(search.is_in_sight());
+        search.again(gun, listener, false);
+        assert!(!search.is_in_sight());
+        plan.blocks.push([[-2.0, 2.0], [4.0, 5.0], [-1.0, 1.0]]);
+        plan.search(&mut search);
+        assert!(!search.is_in_sight());
     }
 
     /// What is heard past the edges, dB, each way when it gets there.
