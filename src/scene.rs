@@ -435,8 +435,8 @@ pub struct Shot<'a> {
     pub aim: Vec3,
     /// How far the bullet flies before it hits something, m.
     pub range: f32,
-    /// The listener sees it where its crack is made, though not the gun: it flies
-    /// on over what they are behind.
+    /// The listener sees the source of the crack or the passing bullet,
+    /// though the gun is hidden.
     pub flies_over: bool,
     /// The listener's own gun, whose action they hear up close.
     pub own: bool,
@@ -1859,15 +1859,21 @@ fn shock_at(shot: &Shot, ear: Vec3) -> Option<(Crack, Vec3)> {
     crack_of(bullet, (shot.muzzle, shot.aim), shot.range, ear)
 }
 
-/// Where the crack that a listener at `ear` hears of a bullet this fast is made, if
-/// they hear one.
-pub fn crack_made_at(
+/// Where to check sight to a hidden gun's bullet. Prefer the crack, then
+/// the closest point of a pass that reaches the listener's plane.
+pub fn flight_sight_point(
     (gun, velocity): (&Gun, f64),
     line: (Vec3, Vec3),
     range: f32,
     ear: Vec3,
 ) -> Option<Vec3> {
-    crack_of((gun.cartridge, velocity), line, range, ear).map(|(_, made)| made)
+    if let Some((_, made)) = crack_of((gun.cartridge, velocity), line, range, ear) {
+        return Some(made);
+    }
+    let (from, aim) = line;
+    let ahead = dot(sub(ear, from), aim);
+    (gun.cartridge.bullet_length > 0. && velocity > 0. && ahead > 0. && ahead <= range)
+        .then(|| along(from, aim, ahead))
 }
 
 fn crack_of(
@@ -3396,7 +3402,7 @@ mod tests {
         };
         let heard = |shot| voices(shot, &field(), &hidden).len();
         assert!(heard(&over) > heard(&past));
-        let made = crack_made_at(
+        let made = flight_sight_point(
             (past.gun, round.velocity),
             (past.muzzle, past.aim),
             past.range,
@@ -3404,7 +3410,7 @@ mod tests {
         );
         let made = made.expect("it is faster than sound");
         assert!(made[1] > -10.0 && made[1] < 0.0, "{made:?}");
-        let stopped = crack_made_at(
+        let stopped = flight_sight_point(
             (past.gun, round.velocity),
             (past.muzzle, past.aim),
             30.0,
@@ -3428,6 +3434,16 @@ mod tests {
             gun,
             ..shot(&round, [-32., 1., 0.], [1., 0., 0.], false)
         };
+        let sight = |range| {
+            flight_sight_point(
+                (gun, round.velocity),
+                (pass.muzzle, pass.aim),
+                range,
+                [0.; 3],
+            )
+        };
+        assert_eq!(sight(pass.range), Some([0., 1., 0.]));
+        assert_eq!(sight(31.), None);
         let stopped = Shot { range: 0., ..pass };
         let site = Site::new(Surroundings::OPEN);
         let wall = Between::Wall {
@@ -3441,6 +3457,11 @@ mod tests {
             voices(&pass, &site, &wall).len(),
             voices(&stopped, &site, &wall).len()
         );
+        let visible = Shot {
+            flies_over: true,
+            ..pass
+        };
+        assert!(voices(&visible, &site, &wall).len() > voices(&pass, &site, &wall).len());
         let direct = voices(&stopped, &site, &Between::Nothing).len();
         let heard = voices(&pass, &site, &Between::Nothing);
         let sides: Vec<_> = heard[direct..]
