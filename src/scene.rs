@@ -220,9 +220,13 @@ impl Flight {
         };
         flight.sent = set_out_towards(Room::ALIKE, |way| flight.sent(way).sqrt());
         let from = sub(shot.muzzle, heard_from);
-        flight.seen = (site.map).along_a_line(from, shot.aim, long, flight.slowness, |way| {
-            flight.sent(way)
-        });
+        flight.seen = site.map.along_a_line(
+            from,
+            shot.aim,
+            long,
+            shockwave::trail(shot.round.velocity),
+            |way| flight.sent(way),
+        );
         flight
     }
 

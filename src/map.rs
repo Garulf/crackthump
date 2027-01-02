@@ -177,15 +177,15 @@ impl Map {
     }
 
     /// Which length of a line, `long` metres on from `start`, a place rings of for
-    /// the listener by each knot, against by a shot beside them: a sound that is
-    /// `slowness` seconds a metre later the further on, and sets out each way with
+    /// the listener by each knot, against by a shot beside them: a sound whose time
+    /// and relative energy come from `emission`, and which sets out each way with
     /// the energy that `lean` tells.
     pub fn along_a_line(
         &self,
         start: Vec3,
         way: Vec3,
         long: f32,
-        slowness: f32,
+        emission: impl Fn(f32) -> (f32, f32),
         lean: impl Fn(Vec3) -> f32,
     ) -> [f32; KNOTS.len()] {
         /// A piece of it is so long, and the further on the longer, m.
@@ -199,10 +199,11 @@ impl Map {
             let on = from + 0.5 * piece;
             let at = along(start, way, on);
             let soonest = length(at) / air::SOUND_SPEED as f32;
+            let (time, energy) = emission(on);
             for (line, knot) in line.iter_mut().zip(KNOTS) {
-                let after = knot - on * slowness;
+                let after = knot - time;
                 if after >= soonest {
-                    *line += piece * self.by_then(at, after, &sends);
+                    *line += piece * energy * self.by_then(at, after, &sends);
                 }
             }
             from += piece;

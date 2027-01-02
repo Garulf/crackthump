@@ -120,14 +120,41 @@ pub fn left_behind(cartridge: &Cartridge, velocity: f64) -> Option<(Vec<f32>, f6
     Some((n_wave(peak, duration), 0.5 * ASIDE * outwards))
 }
 
+fn rise(mach: f64) -> f64 {
+    ((mach - 1.0) / 0.2).clamp(0.0, 1.0)
+}
+
+fn cone(mach: f64) -> f64 {
+    mach.max(1.02).powi(2) - 1.0
+}
+
+// Per metre, energy is proportional to peak² times duration times
+// the outward component of the wave normal. The bore and length cancel.
+fn deposited(mach: f64) -> f64 {
+    let outward = (mach * mach - 1.0).max(0.0).sqrt();
+    rise(mach).powi(2) * outward / cone(mach).powf(0.125)
+}
+
+/// Emission time and energy relative to the baked muzzle wave along the path.
+pub(crate) fn trail(velocity: f64) -> impl Fn(f32) -> (f32, f32) {
+    let start = deposited(velocity / air::SOUND_SPEED);
+    move |at| {
+        let at = f64::from(at);
+        let time = (at * SPEED_LOST_PER_M).exp_m1() / (velocity * SPEED_LOST_PER_M);
+        let energy = deposited(mach(velocity, at));
+        let part = if start > 0.0 { energy / start } else { 0.0 };
+        (time as f32, part as f32)
+    }
+}
+
 /// The far-field shock's peak in pascals and length in seconds, `aside` metres
 /// from the path.
 fn shock(cartridge: &Cartridge, mach: f64, aside: f64) -> (f64, f64) {
     // The Finnish .308 curve reaches its plateau by Mach 1.2. Below
     // that the excess speed, hence the weak shock jump, goes to zero.
     // Bound the extrapolated duration by its value at the old cutoff.
-    let rise = ((mach - 1.0) / 0.2).clamp(0.0, 1.0);
-    let cone = mach.max(1.02).powi(2) - 1.0;
+    let rise = rise(mach);
+    let cone = cone(mach);
     let (d, l) = (cartridge.bore, cartridge.bullet_length);
     (
         rise * 1.075 * SHAPE * air::PRESSURE_PA * cone.powf(0.125) * d
@@ -229,6 +256,23 @@ mod tests {
         let c = crack(&cartridge::LUGER9, 375.0, 0.5, 0.1, 500.0).unwrap();
         assert!((c.made_at - 0.255).abs() < 0.01, "{c:?}");
         assert!((c.distance - 0.264).abs() < 0.01, "{c:?}");
+    }
+
+    #[test]
+    fn the_trail_fades_with_the_local_shock() {
+        let energy = |velocity| {
+            let (wave, counts) = left_behind(&cartridge::LUGER9, velocity).unwrap();
+            counts * wave.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>()
+        };
+        let at = trail(375.);
+        let (time, part) = at(50.);
+        let expected = energy(375. * (-0.055f64).exp()) / energy(375.);
+        assert!(
+            (f64::from(part) / expected - 1.).abs() < 0.05,
+            "{part} {expected}"
+        );
+        assert!((time - 0.13707).abs() < 0.0001);
+        assert_eq!(at(75.).1, 0.);
     }
 
     /// The shock takes its energy from the bullet: a part of what drag costs it.
