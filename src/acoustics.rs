@@ -330,11 +330,11 @@ pub fn meet_where<const OURS: usize, const THEIRS: usize>(
     there: impl Fn(&Vec3) -> bool,
 ) -> Option<Vec3> {
     let to = sub(gun.from, listener.from);
+    let ways = listener.ways();
     let mut best: Option<(f32, Vec3)> = None;
     for (g, gun_clear) in gun.clear.iter().enumerate() {
         let theirs = gun.way(g as f32);
-        for (l, clear) in listener.clear.iter().enumerate() {
-            let ours = listener.way(l as f32);
+        for (&ours, clear) in ways.iter().zip(&listener.clear) {
             let Some((near, far)) = crossing(to, ours, theirs) else {
                 continue;
             };
@@ -380,8 +380,9 @@ impl Passage {
         let half = 0.5 * listener.clear[way].max(0.0);
         let from = along(listener.from, listener.way(way as f32), half);
         let turned = (way as f32 * GOLDEN).fract();
+        let ways = gun.ways();
         let all: Vec<Vec3> = (0..LEVEL)
-            .filter_map(|i| gun.entered(from, level(i, turned)))
+            .filter_map(|i| gun.entered(from, level(i, turned), &ways))
             .collect();
         let tried = all.len().min(Self::TRIED);
         Self {
@@ -401,12 +402,18 @@ impl Passage {
 }
 
 impl<const WAYS: usize> Outlook<WAYS> {
+    fn ways(&self) -> [Vec3; WAYS] {
+        std::array::from_fn(|i| self.way(i as f32))
+    }
+
     /// Where the level way `ahead` from a point outside first enters this view.
-    fn entered(&self, from: Vec3, ahead: Vec3) -> Option<Vec3> {
+    fn entered(&self, from: Vec3, ahead: Vec3, ways: &[Vec3; WAYS]) -> Option<Vec3> {
         let to = sub(self.from, from);
-        (self.clear.iter().enumerate())
-            .filter_map(|(i, clear)| {
-                let (near, far) = crossing(to, ahead, self.way(i as f32))?;
+        self.clear
+            .iter()
+            .zip(ways)
+            .filter_map(|(clear, &way)| {
+                let (near, far) = crossing(to, ahead, way)?;
                 (near > 0.0 && far > 0.0 && far < *clear).then_some((near, far))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
