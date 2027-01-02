@@ -24,3 +24,4 @@ pub mod scene;
 pub mod search;
 pub mod shockwave;
 mod taps;
+pub mod vehicles;
