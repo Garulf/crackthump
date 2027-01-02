@@ -846,7 +846,7 @@ impl Playing {
         let heard = &mut heard[..send.len()];
         let begin = self.begin(now);
         // The bands sound on a little after the wave.
-        if read::<STEP>(&self.voice.wave, begin, &HALVED, [1.0; 2], heard) || begin > 0.0 {
+        if read::<STEP>(&self.voice.wave, begin, &HALVED, heard) || begin > 0.0 {
             for (send, x) in send.iter_mut().zip(heard) {
                 *send += crossover.weigh(&mut self.bands[0], *x, gains);
             }
@@ -870,20 +870,26 @@ impl Playing {
         // The bands sound on a little after the wave.
         let mut is_there = begin > 0.0;
         for ((late, _), heard) in self.ears.iter().zip(&mut heard) {
-            let mut read = |pace: f32, share: [f32; 2]| {
+            let heard = &mut heard[..block.len()];
+            let mut read = |pace: f32, out: &mut [f32]| {
                 let begin = begin - pace * late * OUTPUT_RATE as f32 * PER_FRAME;
-                let (wave, heard) = (&self.voice.wave, &mut heard[..block.len()]);
+                let wave = &self.voice.wave;
                 is_there |= if self.is_fine {
-                    read::<1>(wave, begin, &WHOLE, share, heard)
+                    read::<1>(wave, begin, &WHOLE, out)
                 } else {
-                    read::<STEP>(wave, begin, &HALVED, share, heard)
+                    read::<STEP>(wave, begin, &HALVED, out)
                 };
             };
+            read(was, heard);
             if moves {
-                read(was, [1.0, 0.0]);
-                read(pace, [0.0, 1.0]);
-            } else {
-                read(was, [1.0; 2]);
+                let mut next = [0.0; FINER * BLOCK];
+                read(pace, &mut next[..block.len()]);
+                let step = 1.0 / block.len() as f32;
+                for (i, (old, new)) in heard.iter_mut().zip(&next).enumerate() {
+                    let part = step * i as f32;
+                    // Accumulate into silence as before, including the sign of zero.
+                    *old = (0.0 + (1.0 - part) * *old) + part * new;
+                }
             }
         }
         if is_there {
@@ -927,14 +933,7 @@ static WHOLE: LazyLock<Near> = LazyLock::new(|| Taps::new(1.0));
 static HALVED: LazyLock<Near> = LazyLock::new(|| Taps::new(0.55));
 
 /// Reads `wave` from `begin` every `STEP` samples into a cleared buffer.
-/// When the delay moves, adds two reads with opposite ramps instead.
-fn read<const STEP: usize>(
-    wave: &[f32],
-    begin: f32,
-    taps: &Near,
-    share: [f32; 2],
-    out: &mut [f32],
-) -> bool {
+fn read<const STEP: usize>(wave: &[f32], begin: f32, taps: &Near, out: &mut [f32]) -> bool {
     const { assert!(STEP <= PER_FRAME as usize) }
     /// Frames done in one go, their sums all in registers.
     const ABREAST: usize = 8;
@@ -975,21 +974,12 @@ fn read<const STEP: usize>(
         }
         sum
     };
-    if share == [1.0; 2] {
-        let (chunks, rest) = out.as_chunks_mut::<ABREAST>();
-        for (i, chunk) in chunks.iter_mut().enumerate() {
-            *chunk = filtered(i);
-        }
-        if !rest.is_empty() {
-            rest.copy_from_slice(&filtered(chunks.len())[..rest.len()]);
-        }
-    } else {
-        let grows = (share[1] - share[0]) / out.len() as f32;
-        for (i, chunk) in out.chunks_mut(ABREAST).enumerate() {
-            for (j, (out, sum)) in chunk.iter_mut().zip(filtered(i)).enumerate() {
-                *out += (share[0] + grows * (i * ABREAST + j) as f32) * sum;
-            }
-        }
+    let (chunks, rest) = out.as_chunks_mut::<ABREAST>();
+    for (i, chunk) in chunks.iter_mut().enumerate() {
+        *chunk = filtered(i);
+    }
+    if !rest.is_empty() {
+        rest.copy_from_slice(&filtered(chunks.len())[..rest.len()]);
     }
     true
 }
