@@ -667,10 +667,19 @@ impl Search {
                         self.beside = Some(bend);
                     }
                 }
-                self.beside = match (self.beside, self.last_beside) {
-                    (None, Some(last)) => self.by_the_last(look, last)?,
-                    (found, _) => found,
-                };
+                if let Some(last) = self.last_beside {
+                    // Nearly straight below, moving up or down looks along the ray.
+                    if self.up_across().is_none() {
+                        let out = along(last, unit(self.off_the_way(last)), OFF_THE_WALL);
+                        if self.beside.is_none_or(|b| self.long(out) < self.long(b))
+                            && self.both_see(look, out)?
+                        {
+                            self.beside = Some(out);
+                        }
+                    } else if self.beside.is_none() {
+                        self.beside = self.by_the_last(look, last)?;
+                    }
+                }
                 Step::Gap(0)
             }
             Step::Gap(i) => {
@@ -1326,15 +1335,19 @@ impl Search {
         Ok(())
     }
 
+    fn up_across(&self) -> Option<Vec3> {
+        const LEVEL_ENOUGH: f32 = 0.1;
+        let straight = self.straight();
+        let up = along([0.0, 0.0, 1.0], straight, -straight[2]);
+        (length(up) > LEVEL_ENOUGH).then_some(up)
+    }
+
     /// `metres` from the way beside the wall, off the straight one.
     fn aside_of_the_way(&self, metres: f32) -> Option<Vec3> {
         let bend = self.beside?;
         if self.is_more_upright(bend) {
             // Square to the way, which may be steep.
-            const LEVEL_ENOUGH: f32 = 0.1;
-            let straight = self.straight();
-            let up = along([0.0, 0.0, 1.0], straight, -straight[2]);
-            let off = if length(up) > LEVEL_ENOUGH {
+            let off = if let Some(up) = self.up_across() {
                 along([0.0; 3], up, -self.below(bend).signum())
             } else {
                 self.off_the_way(bend)
@@ -2883,8 +2896,6 @@ mod tests {
             let most = match name {
                 // Seen through a gap it is not heard over the fence as well.
                 "fence" => 12.0,
-                // Straight below the gun, from its front to its ends.
-                "balcony" => 7.5,
                 // From behind both doors to behind one, with a third edge near.
                 "two doors" => 10.5,
                 "past two doors" => 15.0,
