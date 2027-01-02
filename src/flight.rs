@@ -84,7 +84,7 @@ struct Sound {
 }
 
 impl Sound {
-    fn fill(&self, rng: &mut Rng, wave: &mut [f32]) {
+    fn coefficients(&self) -> (f32, f32) {
         // Differentiate twice-smoothed white noise. The spectral maximum
         // satisfies 2 sin(pi f/fs) = (1-a)/sqrt(a). The sum of squared
         // impulse coefficients is 2/(1+a)^3, input variance 1/3.
@@ -92,12 +92,39 @@ impl Sound {
         let s = (std::f64::consts::PI * self.hz.min(0.5 * RATE) / RATE).sin();
         let a = ((1.0 + s * s).sqrt() - s).powi(2) as f32;
         let gain = (self.rms * band.powf(1.5)) as f32 * (1.5 * (1.0 + a).powi(3)).sqrt();
-        let (mut first, mut second) = (0.0, 0.0);
-        for x in wave {
-            first = rng.signed() + a * first;
-            let next = first + a * second;
-            *x = gain * (next - second);
-            second = next;
+        (a, gain)
+    }
+}
+
+#[derive(Default)]
+struct Filter {
+    first: f32,
+    second: f32,
+    low: [[f32; 2]; 2],
+}
+
+impl Filter {
+    fn fill(&mut self, rng: &mut Rng, wave: &mut [f32], from: (f32, f32), to: (f32, f32)) {
+        let (mut a, mut gain) = from;
+        let step = 1. / wave.len() as f32;
+        let da = step * (to.0 - a);
+        let dg = step * (to.1 - gain);
+        for x in &mut *wave {
+            self.first = rng.signed() + a * self.first;
+            let next = self.first + a * self.second;
+            *x = gain * (next - self.second);
+            self.second = next;
+            a += da;
+            gain += dg;
+        }
+        // Four moving averages roll off the ultrasonic tail before slow motion.
+        for [previous, before] in &mut self.low {
+            for x in &mut *wave {
+                let now = *x;
+                *x = 0.25 * (*before + 2.0 * *previous + now);
+                *before = *previous;
+                *previous = now;
+            }
         }
     }
 }
@@ -124,7 +151,15 @@ pub(crate) fn render(
     mask: impl Fn(f64) -> f64,
     mut hear: impl FnMut(Stretch),
 ) {
-    if !(bullet.bullet_length > 0.0 && range > 0.0 && speed > 0.0) {
+    if !(bullet.bullet_length > 0.0
+        && bullet.bore > 0.0
+        && range > 0.0
+        && speed > 0.0
+        && aside >= 0.0)
+        || ![speed, ahead, aside, range, bullet.bore]
+            .iter()
+            .all(|&x| (x as f32).is_finite())
+    {
         return;
     }
     let path = Path {
@@ -143,13 +178,22 @@ pub(crate) fn render(
         }
     });
     let scale = aside.max(20.0 * bullet.bore);
-    let coord = |x: f64| ((x - ahead) / scale).asinh();
-    let position = |u: f64| (ahead + scale * u.sinh()).clamp(0.0, range);
-    // One second of samples per shot. At long range keep the part
+    // With one branch the whole voice budget can follow the turn at
+    // closest approach. A second asinh spends more of it near broadside.
+    let single = speed <= SOUND_SPEED;
+    let coord = |x: f64| {
+        let u = ((x - ahead) / scale).asinh();
+        if single { u.asinh() } else { u }
+    };
+    let position = |u: f64| {
+        let u = if single { u.sinh() } else { u };
+        (ahead + scale * u.sinh()).clamp(0.0, range)
+    };
+    // Half a second at 96 kHz. At long range keep the part
     // nearest the listener even when the approach lasts longer.
     let near = path.arrival(ahead.clamp(0., range));
     let front = path.arrival(turn);
-    let mut budget = RATE as usize;
+    let mut budget = 48_000usize;
     for end in [0.0, range] {
         // Reserve half for the outgoing sound if both branches exist.
         let allowance = if end == 0.0 && turn < range {
@@ -159,9 +203,32 @@ pub(crate) fn render(
         };
         let from = (near - 0.5 * allowance as f64 / RATE).max(front);
         let until = from + allowance as f64 / RATE;
-        let start = coord(turn);
-        let span = coord(end) - start;
-        let count = span.abs().ceil().min(8.) as usize;
+        let limit = |time: f64| {
+            if time <= front {
+                return turn;
+            }
+            if time >= path.arrival(end) {
+                return end;
+            }
+            let (mut low, mut high) = (turn, end);
+            for _ in 0..24 {
+                let mid = 0.5 * (low + high);
+                if path.arrival(mid) < time {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            high
+        };
+        let start = coord(limit(from));
+        let span = coord(limit(until)) - start;
+        let count = if single {
+            (span.abs() * 4.).ceil().min(16.) as usize
+        } else {
+            span.abs().ceil().min(8.) as usize
+        };
+        let mut filter = Filter::default();
         for i in 0..count {
             let place = |part: f64| position(start + span * (i as f64 + part) / count as f64);
             let arrival = path.arrival(place(0.0)).max(from);
@@ -172,33 +239,25 @@ pub(crate) fn render(
                 continue;
             }
             let at = place(0.5);
-            let floor = mask(arrival);
-            if path.sound(at).rms < floor
-                && path.sound(place(0.)).rms < floor
-                && path.sound(place(1.)).rms < floor
-            {
+            let hidden = |x| path.sound(x).rms < mask(path.arrival(x));
+            if hidden(at) && hidden(place(0.)) && hidden(place(1.)) {
+                filter = Filter::default();
                 continue;
             }
             let mut wave = vec![0.0; len];
             let mut first = 0;
-            for j in 0..8 {
-                let last = frames((j + 1) as f64 / 8.).min(len);
+            let mut previous = path.sound(place(0.)).coefficients();
+            for j in 1..=8 {
+                let part = j as f64 / 8.;
+                let last = frames(part).min(len);
                 if last > first {
-                    let sound = path.sound(place((j as f64 + 0.5) / 8.));
-                    sound.fill(rng, &mut wave[first..last]);
+                    let next = path.sound(place(part)).coefficients();
+                    filter.fill(rng, &mut wave[first..last], previous, next);
+                    previous = next;
                     first = last;
                 }
-            }
-            // The observed wake extends to 20 kHz. A four-stage
-            // moving average rolls off the ultrasonic tail before
-            // slow motion could bring it back into the passband.
-            for _ in 0..2 {
-                let (mut previous, mut before) = (0.0, 0.0);
-                for x in &mut wave {
-                    let now = *x;
-                    *x = 0.25 * (before + 2.0 * previous + now);
-                    before = previous;
-                    previous = now;
+                if last == len {
+                    break;
                 }
             }
             budget -= len;
@@ -217,6 +276,86 @@ mod tests {
     use super::*;
     use crate::cartridge::{LUGER9, NATO762};
     use crate::mixer::{Destination, Mixer, OUTPUT_RATE, Voice};
+
+    #[test]
+    fn near_passes_use_the_voice_budget_to_follow_the_turn() {
+        let mut angles = Vec::new();
+        noise(&LUGER9, 270., 32., 0.5, 88., &mut Rng::new(7), |part| {
+            angles.push((part.at - 32.).atan2(0.5));
+        });
+        assert!((2..=16).contains(&angles.len()));
+        // No jump larger than twice the mean step for a half circle.
+        assert!(
+            angles
+                .windows(2)
+                .all(|a| (a[1] - a[0]).abs() <= std::f64::consts::PI / 8.)
+        );
+    }
+
+    #[test]
+    fn a_brief_echo_cannot_hide_the_rest_of_a_stretch() {
+        let mut end = 0.;
+        let impact = 0.011f64.exp_m1() / (270. * 0.0011) + 10. / SOUND_SPEED;
+        render(
+            &LUGER9,
+            270.,
+            [10., 10., 10.],
+            &mut Rng::new(1),
+            |t| if t < impact - 0.001 { 1000. } else { 0. },
+            |p| end = p.arrival + p.wave.len() as f64 / RATE,
+        );
+        assert!((end - impact).abs() < 1. / RATE);
+    }
+
+    #[test]
+    fn a_stretch_boundary_does_not_mute_the_wake() {
+        let mut before = 0.;
+        let mut after = 0.;
+        let mut joins = 0;
+        for seed in 1..=64 {
+            let mut last = None;
+            noise(&LUGER9, 270., 10., 3., 20., &mut Rng::new(seed), |part| {
+                if let Some(end) = last {
+                    before += end;
+                    after += f64::from(part.wave[0]).powi(2);
+                    joins += 1;
+                }
+                last = part.wave.last().map(|x| f64::from(*x).powi(2));
+            });
+        }
+        assert!(joins > 0 && before > 0.);
+        assert!((0.5..2.).contains(&(after / before)), "{after} / {before}");
+    }
+
+    #[test]
+    fn invalid_flights_are_silent_and_hits_stay_finite() {
+        for bad in [f64::NAN, f64::INFINITY, f64::MAX] {
+            for [speed, ahead, aside, range] in [
+                [bad, 10., 1., 20.],
+                [270., bad, 1., 20.],
+                [270., 10., bad, 20.],
+                [270., 10., 1., bad],
+            ] {
+                noise(
+                    &LUGER9,
+                    speed,
+                    ahead,
+                    aside,
+                    range,
+                    &mut Rng::new(1),
+                    |_| panic!("invalid flight"),
+                );
+            }
+        }
+        for speed in [270., 838.] {
+            let mut frames = 0;
+            noise(&LUGER9, speed, 10., 0., 10., &mut Rng::new(1), |part| {
+                assert!(part.wave.iter().all(|x| x.is_finite()));
+                frames += part.wave.len();
+            });
+            assert!((1..=RATE as usize).contains(&frames));
+        }
+    }
 
     #[test]
     fn approach_and_departure_follow_the_retarded_clock() {
@@ -303,7 +442,7 @@ mod tests {
             covered |=
                 part.arrival <= beside && part.arrival + part.wave.len() as f64 / RATE >= beside;
         });
-        assert!(covered && samples <= RATE as usize, "{samples}");
+        assert!(covered && samples <= 48_000, "{samples}");
     }
 
     #[test]
