@@ -15,6 +15,10 @@ pub struct Vehicle {
 }
 
 impl Vehicle {
+    /// The widest lorry with its mirrors, m. Wider are rotors, wings and hulls,
+    /// whose box is mostly air.
+    const WIDEST: f32 = 3.8;
+
     /// Reject torn transforms, reversed or implausibly large bounds.
     pub fn new(origin: Vec3, axes: [Vec3; 3], low: Vec3, high: Vec3) -> Option<Self> {
         let [x, y, z] = axes;
@@ -31,6 +35,9 @@ impl Vehicle {
         for i in 0..3 {
             let width = high[i] - low[i];
             if !(width > 0.0 && width <= 30.0 && low[i].abs().max(high[i].abs()) <= 30.0) {
+                return None;
+            }
+            if i == 0 && width > Self::WIDEST {
                 return None;
             }
             half[i] = width * 0.5;
@@ -278,6 +285,10 @@ mod tests {
         for high in [f32::NAN, 31., -1.] {
             assert!(Vehicle::new(FROM, AXES, [0.; 3], [1., high, 1.]).is_none());
         }
+        let helicopter = Vehicle::new(FROM, AXES, [-5.3, -4.3, -1.7], [5.3, 4.3, 1.7]);
+        assert!(helicopter.is_none());
+        let bus = Vehicle::new(FROM, AXES, [-1.74, -6.2, -1.0], [1.74, 6.2, 2.2]);
+        assert!(bus.is_some());
         let mut axes = AXES;
         axes[0] = axes[1];
         assert!(Vehicle::new(FROM, axes, [0.; 3], [1.; 3]).is_none());
