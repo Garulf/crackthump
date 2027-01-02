@@ -52,6 +52,8 @@ This is `examples/one_shot.rs`, the shot in the first picture:
 In a game you would trace rays from the listener to fill in `Surroundings`, tell `Between` what is in the way of
 each gun, and call `Mixer::render` from the audio thread. `boxed` is a shortcut for trying things out.
 
+If your engine's rays miss parked cars, `vehicles` puts boxes in their place for sound and bullets to get past.
+
 `arsenal::GUNS` has 49 guns. A new one is a row of dimensions: cartridge, barrel length, muzzle device, bolt mass
 and travel, weight. The sound follows from those.
 {% endblock %}
@@ -62,7 +64,8 @@ and travel, weight. The sound follows from those.
 1. `interior` burns the powder behind the bullet and gets the pressure, the gas temperature and the muzzle velocity.
 2. `gas` solves the Euler equations for what leaves the barrel, through a suppressor's baffles if there is one, and
    takes the blast wave off at a probe outside.
-3. `shockwave` works out the N-wave the bullet drags along while it is supersonic.
+3. `shockwave` works out the N-wave the bullet drags along while it is supersonic. `flight` adds the noise of
+   its wake on the way in, past you and away.
 4. `action` adds the slide or bolt hitting its stops, for the shooter's own gun.
 5. `acoustics` and `room` take all of that through the world: spreading, air absorption, reflections, diffraction
    round edges, walls that let some sound through, the reverberation of the place, and that of the room a hidden
@@ -81,27 +84,24 @@ firing at once, 10 ms of sound takes about 0.9 ms. `cargo test --release -- --ig
 ## Is it accurate?
 
 `cargo run --release --example accuracy` holds the simulation against published measurements and exact solutions, and
-prints the source of each. 601 of 627 comparisons are within their limits. 289 of them hold rooms, streets and doors
+prints the source of each. 631 of 651 comparisons are within their limits. 289 of them hold rooms, streets and doors
 against rays traced through the same place, and in 23 the reference is my own formula, to test what the player makes of
-it; the tool says so. It exits with an error because of the other 26, which I left in rather than widen the limits:
+it; the tool says so. It exits with an error because of the other 20, which I left in rather than widen the limits:
 
-- Revolvers and .45 pistols come out 3 to 5 dB too quiet to the side and rear. The gap between a revolver's
-  cylinder and barrel isn't modelled.
-- A 12 gauge is 3 to 4 dB too quiet at some angles.
-- An M16A4 is 4 dB too quiet at 3.67 m on average. Two studies of that rifle differ by about as much.
-- Single shots of a .308 bolt action vary less than real ones do.
+- Well behind the muzzle, at 150 degrees, a .45, a 12 gauge and a .22 come out 4 to 6 dB too loud.
+- A 12 gauge is a little over 3 dB too quiet in two other comparisons.
+- An M16A4 is 4 dB too quiet at 3.67 m on average, and 2 to 3 dB too loud to the rear against that average. Two studies
+  of that rifle differ by about as much.
 - 6 mm glass blocks 5 to 6 dB too much at two frequencies.
-- A suppressed gun in a street rings 4 to 7 dB too loud in five of its time and frequency bands. A bare one 80 m down
-  a street and a suppressed one 60 m down a tunnel are off by a little over 3 dB in one band each.
+- A suppressed gun in a street rings 4 to 7 dB too loud in five of its time and frequency bands.
 - Walking past the gaps of a street, the echoes jump by up to 6.4 dB from one step to the next. My limit is 6.
-- One .22 angle and one short-barrel pressure are just outside.
+- One short-barrel pressure and a rifle's bass at 31.5 Hz are just outside.
 
-Two things are fitted to data. Each powder's burn rate is set so that the cartridge reaches its published pressure
-and velocity from a test barrel, and one loss factor for suppressor baffles is set on measurements of a .22. The
-rest is geometry, material data and gas dynamics.
-{% endblock %}
+Three things are fitted to data. Each powder's burn rate is set so that the cartridge reaches its published pressure
+and velocity from a test barrel, one loss factor for suppressor baffles is set on measurements of a .22, and the
+strength of a passing bullet's noise is set on one chart of a .308. The 12 comparisons with that chart are among those
+above, so they prove little. The rest is geometry, material data and gas dynamics.
 
-{% block contributing %}
 ## Contributing
 
 Measurements are the most useful thing you can send. If you have a calibrated recording or a paper with peak levels
