@@ -13,8 +13,6 @@ pub const SPEED_LOST_PER_M: f64 = 0.0011;
 /// Whitham's integral over M855, M80, M33 and 115 grain 9 mm bullets gives
 /// 0.58 to 0.60.
 const SHAPE: f64 = 0.585;
-/// Slower than this against sound a bullet has no shock worth the name.
-const SLOWEST: f64 = 1.02;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Crack {
@@ -58,7 +56,7 @@ pub fn crack(
 
 /// From where between the muzzle and `last` a bullet's sound comes first of all to
 /// a point: what is made before and after that arrives later.
-fn first_heard(velocity: f64, along: f64, aside: f64, last: f64) -> Option<f64> {
+pub(crate) fn first_heard(velocity: f64, along: f64, aside: f64, last: f64) -> Option<f64> {
     const ROUNDS: usize = 20;
     const NEAR: f64 = 1e-3;
     // How much later a metre further on is heard, in metres of sound; it only
@@ -104,7 +102,7 @@ pub fn mach(velocity: f64, at: f64) -> f64 {
 
 /// How far a bullet flies before it is too slow for a shock, m.
 pub fn falls_silent(velocity: f64) -> f64 {
-    ((velocity / (SLOWEST * air::SOUND_SPEED)).ln() / SPEED_LOST_PER_M).max(0.0)
+    ((velocity / air::SOUND_SPEED).ln() / SPEED_LOST_PER_M).max(0.0)
 }
 
 /// What a metre of a bullet's flight leaves in the air: a wave, and what its
@@ -125,10 +123,15 @@ pub fn left_behind(cartridge: &Cartridge, velocity: f64) -> Option<(Vec<f32>, f6
 /// The far-field shock's peak in pascals and length in seconds, `aside` metres
 /// from the path.
 fn shock(cartridge: &Cartridge, mach: f64, aside: f64) -> (f64, f64) {
-    let cone = mach * mach - 1.0;
+    // The Finnish .308 curve reaches its plateau by Mach 1.2. Below
+    // that the excess speed, hence the weak shock jump, goes to zero.
+    // Bound the extrapolated duration by its value at the old cutoff.
+    let rise = ((mach - 1.0) / 0.2).clamp(0.0, 1.0);
+    let cone = mach.max(1.02).powi(2) - 1.0;
     let (d, l) = (cartridge.bore, cartridge.bullet_length);
     (
-        1.075 * SHAPE * air::PRESSURE_PA * cone.powf(0.125) * d / (aside.powf(0.75) * l.powf(0.25)),
+        rise * 1.075 * SHAPE * air::PRESSURE_PA * cone.powf(0.125) * d
+            / (aside.powf(0.75) * l.powf(0.25)),
         3.684 * SHAPE * mach * aside.powf(0.25) * d
             / (air::SOUND_SPEED * cone.powf(0.375) * l.powf(0.25)),
     )

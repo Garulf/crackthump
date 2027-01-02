@@ -129,6 +129,7 @@ impl Thrown {
 /// anywhere.
 pub struct Round {
     aged: [Wave; AGES],
+    exposure: f64,
     thrown: Thrown,
     action: Option<Wave>,
     directivity: Directivity,
@@ -164,6 +165,12 @@ impl Round {
         });
         Self {
             trail,
+            exposure: fired
+                .wave
+                .iter()
+                .map(|p| f64::from(*p).powi(2))
+                .sum::<f64>()
+                / RATE,
             aged: std::array::from_fn(|i| {
                 air::absorb(&blast::travel(&fired.wave, 1.0, age(i)), age(i)).into()
             }),
@@ -763,7 +770,51 @@ pub fn compose(
         // Its echoes off the mirrors are looked for one by one, wherever the gun is.
         let to_mirrors = if shot.flies_over { &WayIn::Free } else { &ours };
         passing_bullet(shot, listener, site, to_mirrors, &head, &mut play);
-        scattered_shock(shot, listener, site, &ours, &head, &mut play);
+        let echoes = scattered_shock(shot, listener, site, &ours, &head, &mut play);
+        let to = sub(listener.position, shot.muzzle);
+        let mut noise = rng.clone();
+        // A broadband addition below 1% of the reflected energy
+        // changes the level by under 0.05 dB. Use the room's middle
+        // band and the same 45 dB floor as the ear.
+        let mask = |time: f64| {
+            let after = (time - (since - shot.at) / f64::from(OUTPUT_RATE)) as f32;
+            let room = &site.room;
+            let power = if after + 0.5 / (OUTPUT_RATE as f32) < there {
+                0.0
+            } else if after < room::RINGS_AFTER {
+                room.early
+                    .get((after / room::BIN) as usize)
+                    .map_or(0.0, |bin| bin[1] / room::BIN)
+            } else {
+                let late = room.lateness[1].max(room::BIN);
+                room.ringing[1] / late * ((room::RINGS_AFTER - after) / late).exp()
+            };
+            let blast = round.exposure * f64::from(power * fed[1] * fed[1]);
+            (0.01 * (blast + echoes.power(time))).sqrt().max(0.00356)
+        };
+        crate::flight::render(
+            shot.gun.cartridge,
+            round.velocity,
+            [
+                dot(to, shot.aim).into(),
+                length(cross(to, shot.aim)).into(),
+                shot.range.into(),
+            ],
+            &mut noise,
+            mask,
+            |stretch| {
+                let made = along(shot.muzzle, shot.aim, stretch.at as f32);
+                let kept = to_mirrors.by(made).sqrt();
+                if kept > 0.0 {
+                    let gains = air::transmission(stretch.distance).map(|g| kept * g);
+                    play(Voice {
+                        wave: stretch.wave.into(),
+                        at: shot.at + stretch.arrival * f64::from(OUTPUT_RATE),
+                        into: head.ears(unit(sub(made, listener.position)), gains),
+                    });
+                }
+            },
+        );
     }
 }
 
@@ -1848,18 +1899,41 @@ fn scattered_shock(
     way_in: &WayIn,
     head: &Head,
     play: &mut dyn FnMut(Voice),
-) {
+) -> ShockMask {
+    let mut mask = ShockMask::default();
     let Some(trail) = &shot.round.trail else {
-        return;
+        return mask;
     };
     let echoes = off_the_bullet(shot, listener, site, way_in);
     for (i, (path, smear, begins)) in echoes.gathered().enumerate() {
         let echo = &trail.thrown.smeared[smear][i % ALIKE];
+        mask.bins[i] = (
+            begins / f64::from(OUTPUT_RATE),
+            f64::from(trail.energy * path.gains[1].powi(2)),
+        );
         play(Voice {
             wave: echo.wave.clone(),
             at: shot.at + begins,
             into: head.ears(path.from, echo.gains(path.gains)),
         });
+    }
+    mask
+}
+
+#[derive(Default)]
+struct ShockMask {
+    bins: [(f64, f64); MOST_ECHOES],
+}
+
+impl ShockMask {
+    fn power(&self, time: f64) -> f64 {
+        // The ear integrates over 35 ms, longer than the widest smear.
+        const WINDOW: f64 = 0.035;
+        self.bins
+            .iter()
+            .filter(|(start, _)| (0.0..WINDOW).contains(&(time - start)))
+            .map(|(_, energy)| energy / WINDOW)
+            .sum()
     }
 }
 
@@ -3236,7 +3310,10 @@ mod tests {
                     let cosine = 1.0 / shockwave::mach(bullet.1, c.made_at);
                     let lateral = (1.0 - cosine * cosine).sqrt();
                     let bearing = dot(unit(made), right) * side;
-                    assert!((f64::from(bearing) - lateral).abs() < 0.002, "{far} {miss} {c:?}");
+                    assert!(
+                        (f64::from(bearing) - lateral).abs() < 0.002,
+                        "{far} {miss} {c:?}"
+                    );
                     let path = f64::from(miss) / lateral;
                     let at = f64::from(far) - path * cosine;
                     let k = shockwave::SPEED_LOST_PER_M;
@@ -3334,6 +3411,50 @@ mod tests {
             [0.0; 3],
         );
         assert!(stopped.is_none());
+    }
+
+    #[test]
+    fn a_slow_pass_is_heard_on_both_sides_only_when_there_is_a_way() {
+        let gun = gun("Colt M1911A1").unwrap();
+        let round = Round::bake(
+            gun,
+            Muzzle::Bare,
+            calibrate(gun.cartridge),
+            false,
+            &mut Rng::new(9),
+        );
+        assert!(round.velocity < air::SOUND_SPEED);
+        let pass = Shot {
+            gun,
+            ..shot(&round, [-32., 1., 0.], [1., 0., 0.], false)
+        };
+        let stopped = Shot { range: 0., ..pass };
+        let site = Site::new(Surroundings::OPEN);
+        let wall = Between::Wall {
+            around: None,
+            other: None,
+            shared: 0.,
+            thickness: 1.,
+            material: Material::Brick,
+        };
+        assert_eq!(
+            voices(&pass, &site, &wall).len(),
+            voices(&stopped, &site, &wall).len()
+        );
+        let direct = voices(&stopped, &site, &Between::Nothing).len();
+        let heard = voices(&pass, &site, &Between::Nothing);
+        let sides: Vec<_> = heard[direct..]
+            .iter()
+            .filter_map(|v| match v.into {
+                Destination::Head { from, .. } => Some(from.side),
+                _ => None,
+            })
+            .collect();
+        assert!(sides.len() <= 16);
+        assert!(
+            sides.iter().any(|&x| x < -0.5) && sides.iter().any(|&x| x > 0.5),
+            "{sides:?}"
+        );
     }
 
     #[test]

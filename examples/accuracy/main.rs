@@ -83,6 +83,7 @@ struct Part {
 type Work = fn() -> Part;
 
 const PARTS: &[(&str, Work)] = &[
+    ("flight noise", flight_noise),
     ("speed by barrel, 5.56", speeds_556),
     ("speed by barrel, 5.56 short", speeds_556_short),
     ("speed by barrel, 5.56 inch by inch", speeds_inch_by_inch),
@@ -1893,5 +1894,83 @@ impl Octave {
         let y = self.gain * (x - x2) - self.back[0] * y1 - self.back[1] * y2;
         self.past = [x, x1, y, y1];
         y
+    }
+}
+
+fn flight_noise() -> Part {
+    let mut bullet = cartridge::NATO762;
+    bullet.bore = 0.00783;
+    bullet.bullet_length = 0.0231;
+    let checks = [
+        (200., 85.5),
+        (250., 87.5),
+        (300., 91.),
+        (325., 96.),
+        (340., 112.),
+        (360., 126.),
+        (380., 133.),
+        (400., 137.),
+        (420., 138.),
+        (600., 139.),
+        (800., 139.),
+        (1000., 139.),
+    ]
+    .into_iter()
+    .map(|(v, reference)| {
+        // The Mach 1 mark on the plot is at 340 m/s. Match Mach at 5 m.
+        let speed = v * air::SOUND_SPEED / 340.0 * (5.0 * shockwave::SPEED_LOST_PER_M).exp();
+        let mut pressure = vec![0.0; RATE as usize];
+        let mut add = |time: f64, distance: f64, wave: &[f32]| {
+            let at = (time * RATE).round() as usize;
+            for (out, p) in pressure
+                .iter_mut()
+                .skip(at)
+                .zip(air::absorb(wave, distance))
+            {
+                *out += p;
+            }
+        };
+        if let Some(c) = shockwave::crack(&bullet, speed, 32., 10., 132.) {
+            add(
+                c.made_after + c.distance / air::SOUND_SPEED,
+                c.distance,
+                &c.wave(),
+            );
+        }
+        crackthump::flight::noise(&bullet, speed, 32., 10., 132., &mut Rng::new(1), |part| {
+            add(part.arrival, part.distance, &part.wave)
+        });
+        Check {
+            what: format!("{v} m/s at 5 m"),
+            ours: a_weighted_peak(&pressure),
+            reference,
+            // Several dB for shot scatter, blast contamination and
+            // meter response. Near sonic the slope approaches 1 dB per
+            // m/s and the temperature is unknown to several m/s.
+            within: Within::By(if (325.0..=360.0).contains(&v) {
+                8.0
+            } else {
+                5.0
+            }),
+        }
+    })
+    .collect();
+    Part {
+        heading: "Flight noise at 32 m downrange, 10 m aside, peak dBA",
+        source: "http://guns.connect.fi/rs/bulnoise.html".into(),
+        checks,
+    }
+}
+
+#[test]
+fn the_pass_follows_the_finnish_curve() {
+    for check in flight_noise().checks {
+        assert!(
+            check.off() <= 1.0,
+            "{}: {} vs {}",
+            check.what,
+            check.ours,
+            check.reference
+        );
     }
 }
