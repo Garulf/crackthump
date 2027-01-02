@@ -356,13 +356,19 @@ impl Search {
         let Some(front) = self.front else {
             return self.opening();
         };
-        /// So near the straight way on which side a bend is means little, m.
         const CLOSE: f32 = 0.1;
         let beside = self.first.or(self.beside.map(Way::by));
-        // Right by the straight way it is the edge that those go round, too.
+        // Near a frame both searches can find the same edge. At a free corner
+        // the roof and the end still count separately, with overlap in round_both.
         let near = |way: &Way| length(self.off_the_way(way.bend)) < CLOSE;
-        let is_near = beside.iter().chain(&self.other).any(near);
-        let over = self.over.filter(|over| !(is_near && near(over)));
+        let framed = |way: &Way| way.beyond.is_some() || way.frame != [None; 2];
+        let over = self.over.filter(|top| {
+            !near(top)
+                || !beside.iter().chain(&self.other).any(|side| {
+                    near(side)
+                        && (framed(top) || framed(side) || self.is_same_side(top.bend, side.bend))
+                })
+        });
         let mut ways = [over, beside, self.other];
         let long = |way: &Option<Way>| way.map_or(f32::INFINITY, |way| self.long(way.bend));
         ways.sort_by(|a, b| long(a).total_cmp(&long(b)));
@@ -3058,6 +3064,29 @@ mod tests {
             });
             decibels(&tones)
         })
+    }
+
+    #[test]
+    fn both_edges_of_a_screen_count_near_its_corner() {
+        let mut plan = Plan {
+            window: None,
+            walls: vec![],
+            blocks: vec![[[-4.6, 0.0], [-0.01, 0.01], [-4.0, 0.0]]],
+            high: 0.0,
+            rays: 0,
+        };
+        for x in [-0.12, -0.08, -0.04] {
+            let (gun, listener) = ([x, 3.0, -0.07], [x, -6.0, -0.07]);
+            let between = plan.between(gun, listener);
+            let ours = played(gun, listener, &between);
+            let exact = past_a_screen(gun, listener, &[[-4.6, 0.0, -4.0, 0.0]]);
+            for b in 0..2 {
+                assert!(
+                    (ours[b] - exact[b]).abs() < 1.0,
+                    "{x}: {ours:?} against {exact:?}"
+                );
+            }
+        }
     }
 
     /// Somebody crouches behind a car and fires; the listener walks by on its
