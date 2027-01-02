@@ -151,7 +151,9 @@ impl Directivity {
     const CARRIED_AT: f64 = 230.0;
 
     /// `velocity` is the bullet's at the muzzle, m/s.
+    /// A missing or negative speed gives no forward momentum.
     pub fn new(muzzle: Muzzle, velocity: f64) -> Self {
+        let velocity = velocity.max(0.0);
         let bare = Self::FASTEST_MOMENTUM * (1.0 - (-velocity / Self::CARRIED_AT).exp());
         let momentum = bare * (1.0 - muzzle.momentum_taken());
         const STEPS: i32 = 64;
@@ -244,6 +246,17 @@ mod tests {
     use super::*;
     use crate::arsenal::{GUNS, gun};
     use crate::interior::calibrate;
+
+    #[test]
+    fn without_a_forward_speed_the_blast_is_isotropic() {
+        for speed in [0.0, -900.0, f64::NEG_INFINITY, f64::NAN] {
+            let beam = Directivity::new(Muzzle::Bare, speed);
+            assert_eq!(beam.sky(), 1.0);
+            for cosine in [-1.0, 0.0, 1.0] {
+                assert_eq!(beam.towards(cosine), 1.0);
+            }
+        }
+    }
 
     /// Weak-shock theory: a triangular pulse of peak p and length T falls to
     /// p/sqrt(1 + a p/T) and grows by the same factor.
