@@ -799,10 +799,9 @@ fn ways(shot: &Shot, listener: &Listener, between: &Between) -> Vec<Path> {
             between,
         ))];
     };
-    let round = |way: &Way| {
+    let round = |(way, edge): (&Way, [f32; 3])| {
         let long = way.long(shot.muzzle, listener.position).max(distance);
         let air = air::transmission(f64::from(long));
-        let edge = acoustics::round(shot.muzzle, way, listener.position);
         let lean = towards(sub(way.bend, shot.muzzle));
         Path {
             distance: long,
@@ -811,7 +810,11 @@ fn ways(shot: &Shot, listener: &Listener, between: &Between) -> Vec<Path> {
             gains: std::array::from_fn(|b| lean * air[b] * edge[b]),
         }
     };
-    let mut ways: Vec<Path> = (around.iter().chain(other).map(round))
+    let both = [around.as_ref(), other.as_ref()];
+    let edges = acoustics::round_both(shot.muzzle, both, listener.position);
+    let mut ways: Vec<Path> = (both.into_iter().zip(edges))
+        .filter_map(|(way, edge)| way.zip(edge))
+        .map(round)
         .chain([straight(through(*material, *thickness))])
         .collect();
     ways.sort_by(|a, b| b.loudness().total_cmp(&a.loudness()));

@@ -476,6 +476,57 @@ pub(crate) fn round(gun: Vec3, way: &Way, listener: Vec3) -> [f32; 3] {
     std::array::from_fn(|i| a[i] * b[i] * both[i] * once)
 }
 
+/// [`round`], by the way round and the way round another side. What passes by the
+/// corner between the two is in both, and is taken out of them once: mostly of the
+/// longer one, of either as much when they are as long.
+pub(crate) fn round_both(
+    gun: Vec3,
+    [around, other]: [Option<&Way>; 2],
+    listener: Vec3,
+) -> [Option<[f32; 3]>; 2] {
+    let parts = [around, other].map(|way| way.map(|way| round(gun, way, listener)));
+    let (Some(ways), [Some(first), Some(second)]) = (around.zip(other), parts) else {
+        return parts;
+    };
+    let straight = length(sub(listener, gun));
+    let common = at_one_corner(gun, ways, listener);
+    let detour = |way: &Way| (way.long(gun, listener) - straight).max(1e-4).powi(2);
+    let (one, two) = (detour(ways.0), detour(ways.1));
+    let without = |part: [f32; 3], gives: f32, by: [f32; 3]| {
+        let given = common * gives / (one + two);
+        std::array::from_fn(|b| part[b] * (1.0 - given * (straight * by[b]).min(1.0)))
+    };
+    [
+        Some(without(first, one, second)),
+        Some(without(second, two, first)),
+    ]
+}
+
+/// How far two ways lead by the same corner: 1 for one over a wall and one round
+/// its end, 0 for two round opposite ends or when the edge of one ends before the
+/// corner.
+fn at_one_corner(gun: Vec3, (a, b): (&Way, &Way), listener: Vec3) -> f32 {
+    const NEAR: f32 = 0.05;
+    let ahead = unit(sub(listener, gun));
+    let off = |point: Vec3| {
+        let to = sub(point, gun);
+        along(to, ahead, -dot(to, ahead))
+    };
+    let reaches = |way: &Way, other: &Way| {
+        let (from, to) = (off(way.bend), off(other.bend));
+        let there = unit(to);
+        let corner = dot(sub(to, from), there).max(NEAR);
+        (way.beyond.into_iter())
+            .chain(way.frame.into_iter().flatten())
+            .map(|end| dot(sub(off(end), from), there))
+            .filter(|end| *end > NEAR)
+            .map(|end| ((end / corner - 0.8) / 0.4).clamp(0.0, 1.0))
+            .fold(1.0, f32::min)
+    };
+    let sideways = dot(unit(off(a.bend)), unit(off(b.bend)));
+    (1.0 + sideways).clamp(0.0, 1.0) * reaches(a, b) * reaches(b, a)
+}
+
 /// By a way with a single bend, which `hides` the two from each other or is only
 /// beside the way.
 fn round_one(gun: Vec3, way: &Way, hides: bool, listener: Vec3) -> [f32; 3] {

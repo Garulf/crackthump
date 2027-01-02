@@ -1934,7 +1934,7 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acoustics::{level, through};
+    use crate::acoustics::{level, round_both, through};
     use crate::scene::past_the_edges;
 
     /// Walls, all as `high`, seen from above.
@@ -2416,8 +2416,10 @@ mod tests {
         };
         let apart = length(sub(gun, listener));
         let mut sum = [0.0; 3];
-        for way in around.iter().chain(other) {
-            let part = round(gun, way, listener);
+        for part in round_both(gun, [around.as_ref(), other.as_ref()], listener)
+            .into_iter()
+            .flatten()
+        {
             (sum.iter_mut().zip(part)).for_each(|(sum, part)| *sum += apart * part);
         }
         sum
@@ -2884,43 +2886,71 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
-    /// What gets through holes in a thin rigid wall at y = 0 against what there
-    /// would be without it, dB: the sound of every bit of them (Rayleigh).
-    fn through_holes(gun: Vec3, listener: Vec3, holes: &[[f32; 4]]) -> [f32; 3] {
-        const FINE: f64 = 0.01;
-        const TONES: usize = 8;
+    const BANDS: [[f64; 2]; 3] = [[100.0, 600.0], [600.0, 3_500.0], [3_500.0, 18_000.0]];
+
+    /// What gets to the listener through parts of the plane y = 0, against what
+    /// does without a wall there, by band and tone: the sound of every bit of
+    /// them (Rayleigh).
+    fn through_the_plane(
+        gun: Vec3,
+        listener: Vec3,
+        parts: &[[f32; 4]],
+        bands: &[[f64; 2]],
+        fine: f64,
+    ) -> Vec<[[f64; 2]; 8]> {
         let straight = f64::from(length(sub(listener, gun)));
-        [[100.0, 600.0], [600.0, 3_500.0], [3_500.0, 18_000.0]].map(|[low, high]: [f64; 2]| {
-            let mut energy = 0.0;
-            for tone in 0..TONES {
-                let hz = low * (high / low).powf((tone as f64 + 0.5) / TONES as f64);
-                let k = f64::from(TAU) * hz / crate::air::SOUND_SPEED;
-                let (mut re, mut im) = (0.0, 0.0);
-                for [left, right, low, high] in holes.iter().map(|h| h.map(f64::from)) {
-                    let steps = |from: f64, to: f64| ((to - from) / FINE).round() as usize;
-                    for i in 0..steps(left, right) {
-                        for j in 0..steps(low, high) {
-                            let x = left + (i as f64 + 0.5) * FINE;
-                            let z = low + (j as f64 + 0.5) * FINE;
-                            let off = |p: Vec3| {
-                                let [px, py, pz] = p.map(f64::from);
-                                ((px - x).powi(2) + py * py + (pz - z).powi(2)).sqrt()
-                            };
-                            let (r, s) = (off(gun), off(listener));
-                            let part = f64::from(gun[1].abs()) / (r * r * s) * FINE * FINE
-                                / f64::from(TAU);
-                            let turn = k * (r + s);
-                            let (sin, cos) = turn.sin_cos();
-                            // The gradient: ik - 1/r.
-                            re += part * (-k * sin - cos / r);
-                            im += part * (k * cos - sin / r);
-                        }
+        let of_tone = |[low, high]: [f64; 2], tone: usize| {
+            let hz = low * (high / low).powf((tone as f64 + 0.5) / 8.0);
+            let k = f64::from(TAU) * hz / crate::air::SOUND_SPEED;
+            let (mut re, mut im) = (0.0, 0.0);
+            for [left, right, low, high] in parts.iter().map(|h| h.map(f64::from)) {
+                let cells = |from: f64, to: f64| {
+                    let count = ((to - from) / fine).ceil();
+                    (count as usize, (to - from) / count)
+                };
+                let ((across, wide), (up, tall)) = (cells(left, right), cells(low, high));
+                for i in 0..across {
+                    for j in 0..up {
+                        let x = left + (i as f64 + 0.5) * wide;
+                        let z = low + (j as f64 + 0.5) * tall;
+                        let off = |p: Vec3| {
+                            let [px, py, pz] = p.map(f64::from);
+                            ((px - x).powi(2) + py * py + (pz - z).powi(2)).sqrt()
+                        };
+                        let (r, s) = (off(gun), off(listener));
+                        let part =
+                            f64::from(gun[1].abs()) / (r * r * s) * wide * tall / f64::from(TAU);
+                        let (sin, cos) = (k * (r + s - straight)).sin_cos();
+                        // The gradient, 1/r - ik, for a source on this side.
+                        re += part * (k * sin + cos / r);
+                        im += part * (sin / r - k * cos);
                     }
                 }
-                energy += (re * re + im * im) * straight * straight / TONES as f64;
             }
-            10.0 * energy.log10() as f32
-        })
+            [re * straight, im * straight]
+        };
+        (bands.iter())
+            .map(|band| std::array::from_fn(|tone| of_tone(*band, tone)))
+            .collect()
+    }
+
+    fn decibels(tones: &[[f64; 2]; 8]) -> f32 {
+        let energy: f64 = tones.iter().map(|[re, im]| re * re + im * im).sum();
+        10.0 * (energy / 8.0).log10() as f32
+    }
+
+    /// What gets through holes in a thin rigid wall at y = 0 against what there
+    /// would be without it, dB.
+    fn through_holes(gun: Vec3, listener: Vec3, holes: &[[f32; 4]]) -> [f32; 3] {
+        let bands = through_the_plane(gun, listener, holes, &BANDS, 0.01);
+        [0, 1, 2].map(|b| decibels(&bands[b]))
+    }
+
+    /// What gets past a thin rigid screen at y = 0, dB: all there is without what
+    /// would come through where it is.
+    fn past_a_screen(gun: Vec3, listener: Vec3, screen: &[[f32; 4]]) -> [f32; 2] {
+        let bands = through_the_plane(gun, listener, screen, &BANDS[..2], 0.02);
+        [0, 1].map(|b| decibels(&bands[b].map(|[re, im]| [1.0 - re, -im])))
     }
 
     #[test]
@@ -2946,6 +2976,70 @@ mod tests {
         plan.walls.push([0.0, 0.0, 1.0, 0.0]);
         search.again(gun, listener, false);
         assert!(!by_the_gap(plan.search(&mut search)));
+    }
+
+    /// What is heard past the edges, dB, each way when it gets there.
+    fn played(gun: Vec3, listener: Vec3, between: &Between) -> [f32; 2] {
+        let straight = length(sub(listener, gun));
+        let ways: Vec<(f32, [f32; 3])> = match between {
+            Between::Wall { around, other, .. } => {
+                let both = [around.as_ref(), other.as_ref()];
+                (both.into_iter().zip(round_both(gun, both, listener)))
+                    .filter_map(|(way, part)| way.zip(part))
+                    .map(|(way, part)| (way.long(gun, listener) - straight, part))
+                    .map(|(longer, part)| (longer, part.map(|p| p * straight)))
+                    .collect()
+            }
+            _ => vec![(0.0, past_the_edges(gun, listener, between))],
+        };
+        [0, 1].map(|b| {
+            let [low, high] = BANDS[b];
+            let tones = std::array::from_fn(|tone| {
+                let hz = low * (high / low).powf((tone as f64 + 0.5) / 8.0);
+                let turn = f64::from(TAU) * hz / crate::air::SOUND_SPEED;
+                ways.iter().fold([0.0; 2], |[re, im], (longer, part)| {
+                    let (sin, cos) = (turn * f64::from(*longer)).sin_cos();
+                    [re + f64::from(part[b]) * cos, im + f64::from(part[b]) * sin]
+                })
+            });
+            decibels(&tones)
+        })
+    }
+
+    /// Somebody crouches behind a car and fires; the listener walks by on its
+    /// other side.
+    #[test]
+    fn a_car_lets_by_what_waves_do() {
+        // From the side: body and cabin, down to the road.
+        let shape = [[-2.3, 2.3, -9.0, 0.95], [-1.1, 1.5, 0.95, 1.45]];
+        let mut plan = Plan {
+            window: None,
+            walls: vec![],
+            blocks: (shape.iter())
+                .map(|&[left, right, low, high]| [[left, right], [-0.01, 0.01], [low, high]])
+                .chain([[[-90.0, 90.0], [-90.0, 90.0], [-90.0, -8.9]]])
+                .collect(),
+            high: 0.0,
+            rays: 0,
+        };
+        let mut worst = 0.0f32;
+        let crossing = (0..33).map(|i| [0.25 * i as f32 - 4.0, -6.0, 1.6]);
+        let up = (0..9).map(|i| [0.3, -6.0, 1.0 + 0.2 * i as f32]);
+        for [x, y, z] in crossing.chain(up) {
+            let (gun, listener) = ([0.3, 3.0, 0.9], [x, y, z]);
+            let mut search = Search::new(gun, listener);
+            for _ in 0..3 {
+                plan.search(&mut search);
+                search.again(gun, listener, true);
+            }
+            let between = plan.search(&mut search);
+            let ours = played(gun, listener, &between);
+            let exact = past_a_screen(gun, listener, &shape);
+            let off = [0, 1].map(|b| ours[b] - exact[b]);
+            println!("car {x:.2} {z:.1}: {ours:.1?} exact {exact:.1?} dB, {off:.1?}");
+            worst = worst.max(off[0].abs()).max(off[1].abs());
+        }
+        assert!(worst < 3.5, "{worst:.1} dB");
     }
 
     #[test]
