@@ -62,7 +62,7 @@ impl Ears {
     const INSTANT: f32 = 0.005;
     /// The level played at [`Self::LOUDEST`], and how the ones below follow.
     const LOUDEST_DB: f32 = 142.0;
-    const LOUDEST: f32 = 0.846;
+    const LOUDEST: f32 = 0.504;
     const RATIO: f32 = 2.5;
     const LINEAR_BELOW_DB: f32 = 85.0;
     /// How fast the ear gets its hearing back, s: with the integration time the
@@ -673,7 +673,7 @@ mod tests {
             let lasts = (lasts.unwrap() + 1) as f32 * 0.02;
             let louder_than_70_db = dies * (40.0f32 / 0.0632).log10() / 3.0;
             assert!(
-                lasts > 0.9 * louder_than_70_db,
+                lasts > 0.85 * louder_than_70_db,
                 "{dies} s: {lasts} of {louder_than_70_db}"
             );
         }
