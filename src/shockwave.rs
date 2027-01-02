@@ -40,12 +40,13 @@ pub fn crack(
     if cartridge.bullet_length == 0.0 {
         return None;
     }
-    /// Closer to the path than this a far-field shock says nothing, m.
-    const NEAREST: f64 = 0.3;
+    // Stop at the nearest measured part of the pressure slope (Fig. 5,
+    // https://stacks.cdc.gov/view/cdc/217132/cdc_217132_DS1.pdf).
+    let nearest = 20.0 * cartridge.bore;
     let last = range.min(along).min(falls_silent(velocity));
     let made_at = first_heard(velocity, along, aside, last)?;
     let mach = mach(velocity, made_at);
-    let (peak, duration) = shock(cartridge, mach, aside.max(NEAREST));
+    let (peak, duration) = shock(cartridge, mach, aside.max(nearest));
     Some(Crack {
         made_at,
         made_after: ((SPEED_LOST_PER_M * made_at).exp() - 1.0) / (SPEED_LOST_PER_M * velocity),
@@ -171,6 +172,33 @@ mod tests {
         assert!((100.0..300.0).contains(&c.peak), "{c:?}");
         assert!((250e-6..320e-6).contains(&c.duration), "{c:?}");
         assert!(c.made_at < 100.0);
+    }
+
+    /// Peak errors stayed roughly constant over 20 to 100 diameters, Fig. 5,
+    /// <https://stacks.cdc.gov/view/cdc/217132/cdc_217132_DS1.pdf>.
+    #[test]
+    fn close_passes_follow_the_measured_peak_slope() {
+        let bullet = &cartridge::NATO556;
+        let peak = |diameters| {
+            crack(bullet, 880.0, 60.0, diameters * bullet.bore, 300.0)
+                .unwrap()
+                .peak
+        };
+        let rise = 20.0 * (peak(20.0) / peak(100.0)).log10();
+        assert!((rise - 10.48).abs() < 1.0, "{rise} dB");
+        assert!(peak(0.0).is_finite());
+    }
+
+    /// At 3 m, the 196-shot fit in Fig. 9 gives 221 microseconds for 7.62 mm.
+    /// Stoughton, Table II, gives a peak exponent of -0.734 +/- 0.015
+    /// between 3 and 10 m, <https://doi.org/10.1121/1.419904>.
+    #[test]
+    fn rifle_cracks_at_three_metres_follow_the_measured_duration_and_decay() {
+        let at = |miss| crack(&cartridge::NATO762, 838.0, 100.0, miss, 500.0).unwrap();
+        let near = at(3.0);
+        assert!((near.duration - 221e-6).abs() < 0.1 * 221e-6, "{near:?}");
+        let exponent = (near.peak / at(10.0).peak).ln() / 0.3_f64.ln();
+        assert!((exponent + 0.734).abs() < 0.02, "{exponent}");
     }
 
     /// Too slow by the time it is abreast, it still was fast enough before.

@@ -1827,7 +1827,7 @@ fn crack_of(
 ) -> Option<(Crack, Vec3)> {
     let to = sub(ear, muzzle);
     let ahead = dot(to, aim);
-    let aside = (dot(to, to) - ahead * ahead).max(0.0).sqrt();
+    let aside = length(cross(to, aim));
     let crack = shockwave::crack(
         cartridge,
         velocity,
@@ -3221,6 +3221,31 @@ mod tests {
         }
         let [first, _, last] = thirds;
         assert!((first / last - 1.0).abs() < 0.1, "{thirds:?}");
+    }
+
+    #[test]
+    fn close_passes_keep_their_direction_and_arrival_at_long_range() {
+        let bullet = (&crate::cartridge::NATO556, 880.0);
+        let aim = unit([3.0, -4.0, 0.0]);
+        let right = [0.8, 0.6, 0.0];
+        for far in [10.0, 60.0, 200.0] {
+            for miss in [0.1, 0.5, 3.0, 5.0] {
+                for side in [-1.0, 1.0] {
+                    let muzzle = along(right.map(|x| x * miss * side), aim, -far);
+                    let (c, made) = crack_of(bullet, (muzzle, aim), 300.0, [0.0; 3]).unwrap();
+                    let cosine = 1.0 / shockwave::mach(bullet.1, c.made_at);
+                    let lateral = (1.0 - cosine * cosine).sqrt();
+                    let bearing = dot(unit(made), right) * side;
+                    assert!((f64::from(bearing) - lateral).abs() < 0.002, "{far} {miss} {c:?}");
+                    let path = f64::from(miss) / lateral;
+                    let at = f64::from(far) - path * cosine;
+                    let k = shockwave::SPEED_LOST_PER_M;
+                    let arrival = (k * at).exp_m1() / (k * bullet.1) + path / air::SOUND_SPEED;
+                    let heard = c.made_after + c.distance / air::SOUND_SPEED;
+                    assert!((heard - arrival).abs() < 1e-6, "{far} {miss} {c:?}");
+                }
+            }
+        }
     }
 
     #[test]
