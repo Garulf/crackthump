@@ -52,6 +52,11 @@ impl Vehicle {
         })
     }
 
+    /// The world's rays are known to miss it, and no probe is needed.
+    pub fn is_out_of_reach(&mut self) {
+        (self.missing, self.probed) = (Some(true), true);
+    }
+
     /// The same vehicle a moment later.
     pub fn follow(&mut self, before: &Self) {
         self.missing = self.missing.or(before.missing);
@@ -130,6 +135,22 @@ impl Vehicle {
             found
         }
     }
+}
+
+/// The bounds of a vehicle's solid shape if they fit those of its model, else
+/// the model's. The shape has the load on a lorry's back, and no mirrors.
+pub fn truer_bounds(model: [Vec3; 2], shape: Option<[Vec3; 2]>) -> [Vec3; 2] {
+    const LOAD: f32 = 4.0;
+    let fits = |[low, high]: &[Vec3; 2]| {
+        (0..3).all(|i| {
+            let more = if i == 0 { 0.2 } else { LOAD };
+            low[i] < high[i]
+                && (model[0][i] - more..=model[1][i]).contains(&low[i])
+                && (model[0][i]..=model[1][i] + more).contains(&high[i])
+                && high[i] - low[i] > 0.3 * (model[1][i] - model[0][i])
+        })
+    };
+    shape.filter(fits).unwrap_or(model)
 }
 
 /// Squared distance to the closest point on any listener-to-gun segment.
@@ -278,6 +299,23 @@ mod tests {
         assert!(now.stop(FROM, TO, None, None, |_, _| None).is_some());
         assert!(now.stop(FROM, TO, None, None, |_, _| Some(false)).is_none());
         assert!(now.stop(FROM, TO, None, None, |_, _| panic!()).is_none());
+        now.is_out_of_reach();
+        assert!(now.stop(FROM, TO, None, None, |_, _| panic!()).is_some());
+    }
+
+    #[test]
+    fn a_lorry_has_its_load_and_nonsense_does_not_count() {
+        let chassis = [[-1.60, -4.39, -1.19], [1.61, 3.31, 1.42]];
+        let loaded = [[-1.56, -5.54, -1.20], [1.56, 3.10, 2.39]];
+        assert_eq!(truer_bounds(chassis, Some(loaded)), loaded);
+        assert_eq!(truer_bounds(chassis, None), chassis);
+        for bad in [f32::NAN, 1e9, -5.0, -1.0] {
+            let odd = [loaded[0], [1.56, 3.10, bad]];
+            assert_eq!(truer_bounds(chassis, Some(odd)), chassis, "{bad}");
+        }
+        let motorcycle = [[-0.49, -1.12, -0.54], [0.49, 1.23, 0.85]];
+        let without_bars = [[-0.18, -1.04, -0.50], [0.18, 1.18, 0.70]];
+        assert_eq!(truer_bounds(motorcycle, Some(without_bars)), without_bars);
     }
 
     #[test]
