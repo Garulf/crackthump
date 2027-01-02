@@ -3,13 +3,15 @@
 
 use crate::acoustics::{Hit, Material, Vec3, along, cross, dot, length, sub};
 
-/// A snapshot in model axes. A new snapshot needs a new collision probe.
-#[derive(Clone, Copy)]
+/// A snapshot in model axes. A new snapshot needs a new collision probe, and
+/// goes by what the last one found until then.
+#[derive(Clone, Copy, Debug)]
 pub struct Vehicle {
     center: Vec3,
     axes: [Vec3; 3],
     half: Vec3,
     missing: Option<bool>,
+    probed: bool,
 }
 
 impl Vehicle {
@@ -39,18 +41,13 @@ impl Vehicle {
             axes,
             half,
             missing: None,
+            probed: false,
         })
     }
 
-    /// Squared distance to the closest point on any listener-to-gun segment.
-    pub fn proximity(&self, listener: Vec3, guns: impl Iterator<Item = Vec3>) -> f32 {
-        let offset = sub(self.center, listener);
-        guns.fold(dot(offset, offset), |nearest, gun| {
-            let line = sub(gun, listener);
-            let t = (dot(offset, line) / dot(line, line)).clamp(0.0, 1.0);
-            let away = along(offset, line, -t);
-            nearest.min(dot(away, away))
-        })
+    /// The same vehicle a moment later.
+    pub fn follow(&mut self, before: &Self) {
+        self.missing = self.missing.or(before.missing);
     }
 
     /// Whether the model encloses a point, allowing extra room on each face.
@@ -114,9 +111,11 @@ impl Vehicle {
         if found.is_some_and(|h| self.contains(h.point, 0.0)) {
             return found;
         }
-        if self.missing.is_none() {
+        if !self.probed {
             let side = |n| along(self.center, self.axes[0], n);
-            self.missing = probe_clear(side(-self.half[0] * 2.0), side(self.half[0] * 2.0));
+            let clear = probe_clear(side(-self.half[0] * 2.0), side(self.half[0] * 2.0));
+            self.probed = clear.is_some();
+            self.missing = clear.or(self.missing);
         }
         if self.missing == Some(true) {
             Some(hit)
@@ -126,7 +125,18 @@ impl Vehicle {
     }
 }
 
-/// The nearest vehicles, bounded like the list of guns. Reuse between scans.
+/// Squared distance to the closest point on any listener-to-gun segment.
+pub fn off_the_lines(place: Vec3, listener: Vec3, guns: impl Iterator<Item = Vec3>) -> f32 {
+    let offset = sub(place, listener);
+    guns.fold(dot(offset, offset), |nearest, gun| {
+        let line = sub(gun, listener);
+        let long = dot(line, line).max(f32::MIN_POSITIVE);
+        let away = along(offset, line, -(dot(offset, line) / long).clamp(0.0, 1.0));
+        nearest.min(dot(away, away))
+    })
+}
+
+/// The vehicles nearest to the lines of fire. Reuse between scans.
 pub struct Nearby<T>(Vec<(f32, T)>);
 
 impl<T> Default for Nearby<T> {
@@ -136,29 +146,40 @@ impl<T> Default for Nearby<T> {
 }
 
 impl<T> Nearby<T> {
+    /// About as many as a busy street has within 100 m.
+    const LIMIT: usize = 160;
+
     /// Start another scan without releasing the storage.
     pub fn clear(&mut self) {
         self.0.clear();
     }
 
-    /// Keep the nearest 48, in order of distance from the lines of fire.
+    /// Keep it if there is room, or instead of the farthest.
     pub fn consider(&mut self, distance_squared: f32, item: T) {
-        const LIMIT: usize = 48;
         if !distance_squared.is_finite() {
             return;
         }
-        let at = self.0.partition_point(|&(d, _)| d <= distance_squared);
-        if at < LIMIT {
-            if self.0.len() == LIMIT {
-                self.0.pop();
-            }
-            self.0.insert(at, (distance_squared, item));
+        if self.0.len() < Self::LIMIT {
+            self.0.push((distance_squared, item));
+            return;
+        }
+        let farthest = self.0.iter_mut().max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(farthest) = farthest.filter(|f| f.0 > distance_squared) {
+            *farthest = (distance_squared, item);
         }
     }
 
-    /// Visit candidates nearest the lines of fire first.
+    /// The scan is over: the nearest come first.
+    pub fn settle(&mut self) {
+        self.0.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    }
+
     pub fn candidates(&mut self) -> impl Iterator<Item = &mut T> {
         self.0.iter_mut().map(|(_, item)| item)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().map(|(_, item)| item)
     }
 }
 
@@ -238,6 +259,21 @@ mod tests {
     }
 
     #[test]
+    fn a_vehicle_stays_a_wall_while_no_probe_can_be_spared() {
+        let mut before = van();
+        assert!(
+            before
+                .stop(FROM, TO, None, None, |_, _| Some(true))
+                .is_some()
+        );
+        let mut now = van();
+        now.follow(&before);
+        assert!(now.stop(FROM, TO, None, None, |_, _| None).is_some());
+        assert!(now.stop(FROM, TO, None, None, |_, _| Some(false)).is_none());
+        assert!(now.stop(FROM, TO, None, None, |_, _| panic!()).is_none());
+    }
+
+    #[test]
     fn reject_bad_snapshots() {
         for high in [f32::NAN, 31., -1.] {
             assert!(Vehicle::new(FROM, AXES, [0.; 3], [1., high, 1.]).is_none());
@@ -251,11 +287,15 @@ mod tests {
     #[test]
     fn a_distant_gun_can_bring_a_vehicle_into_the_shortlist() {
         let mut near = Nearby::default();
-        for i in 1..100 {
+        for i in (1..300).rev() {
             near.consider(i as f32, i);
         }
-        near.consider(van().proximity(FROM, [FROM, TO].into_iter()), 0);
-        assert!(near.candidates().map(|i| *i).eq(0..48));
+        near.consider(
+            off_the_lines([5., 0.5, 1.], FROM, [FROM, TO].into_iter()),
+            0,
+        );
+        near.settle();
+        assert!(near.iter().copied().eq(0..160));
     }
 
     /// cargo test --release --lib vehicle_cost -- --ignored --nocapture
@@ -263,12 +303,12 @@ mod tests {
     #[ignore]
     fn vehicle_cost() {
         use std::hint::black_box;
-        let mut list = [van(); 48];
+        let mut list = [van(); 160];
         for (i, v) in list.iter_mut().enumerate() {
             v.center[1] = i as f32;
-            v.missing = Some(true);
+            (v.missing, v.probed) = (Some(true), true);
         }
-        for n in [0, 48, 48, 48] {
+        for n in [0, 48, 160, 160] {
             let start = std::time::Instant::now();
             for _ in 0..100_000 {
                 let mut found = None;
