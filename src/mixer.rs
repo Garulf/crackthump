@@ -195,8 +195,12 @@ impl Crossover {
         const ROUNDS: usize = 8;
         let mut gains = wanted;
         for _ in 0..ROUNDS {
+            let previous = gains;
             for (b, wanted) in wanted.into_iter().enumerate() {
                 gains[b] *= wanted / size(gains, self.tones[b]).max(1e-12);
+            }
+            if gains.map(f32::to_bits) == previous.map(f32::to_bits) {
+                break;
             }
         }
         gains
@@ -337,10 +341,11 @@ impl From<Voice> for Playing {
         let crossover = &*OURS;
         let loud = voice.wave.peak * voice.into.loud();
         let is_fine = matches!(voice.into, Destination::Head { pace, .. } if pace < SLOW);
-        let ears = fitted(
-            self::crossover(is_fine),
-            voice.into.ears().unwrap_or_default(),
-        );
+        let ears = voice
+            .into
+            .ears()
+            .map(|ears| fitted(self::crossover(is_fine), ears))
+            .unwrap_or_default();
         match &mut voice.into {
             Destination::Ears(_) | Destination::Head { .. } => {}
             Destination::Place(gains) | Destination::Beyond { gains, .. } => {
