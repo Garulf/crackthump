@@ -75,6 +75,7 @@ fn a_firefight() {
                     muzzle,
                     aim: [0.0, 1.0, 0.0],
                     range: 300.0,
+                    flies_over: false,
                     own: shooter == 0,
                     at,
                     around,
@@ -162,6 +163,7 @@ fn twenty_rifles_at_once() {
                                 muzzle: [if is_hidden { 10.0 } else { 2.0 }, away, 0.0],
                                 aim: [0.0, -1.0, 0.0],
                                 range: 300.0,
+                                flies_over: false,
                                 own: false,
                                 at: (fired * 3360 + 960) as f64,
                                 around: is_hidden.then_some(Beyond {

@@ -47,6 +47,7 @@ fn main() -> std::io::Result<()> {
         own: false,
         at: 4800.0,
         around: None,
+        flies_over: false,
     };
 
     let mut mixer = Mixer::new();

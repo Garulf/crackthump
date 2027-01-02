@@ -238,6 +238,7 @@ fn render(take: &Take) -> Vec<[f32; 2]> {
                 muzzle: burst.from,
                 aim,
                 range: 400.0,
+                flies_over: false,
                 own,
                 at: time * f64::from(OUTPUT_RATE),
                 around: None,

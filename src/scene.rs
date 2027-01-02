@@ -9,6 +9,7 @@ use crate::action;
 use crate::air;
 use crate::arsenal::{Gun, Muzzle};
 use crate::blast::{self, Directivity};
+use crate::cartridge::Cartridge;
 use crate::gas::RATE;
 use crate::interior::Burn;
 use crate::map::Map;
@@ -131,7 +132,7 @@ pub struct Round {
     thrown: Thrown,
     action: Option<Wave>,
     directivity: Directivity,
-    velocity: f64,
+    pub velocity: f64,
     trail: Option<Trail>,
 }
 
@@ -427,6 +428,9 @@ pub struct Shot<'a> {
     pub aim: Vec3,
     /// How far the bullet flies before it hits something, m.
     pub range: f32,
+    /// The listener sees it where its crack is made, though not the gun: it flies
+    /// on over what they are behind.
+    pub flies_over: bool,
     /// The listener's own gun, whose action they hear up close.
     pub own: bool,
     /// The frame it was fired at.
@@ -755,8 +759,10 @@ pub fn compose(
         let fed = fed.map(|gain| rings * gain);
         working_action(shot, &ways, fed, site, &head, &mut play);
     }
-    if !matches!(between, Between::Wall { .. }) {
-        passing_bullet(shot, listener, site, &ours, &head, &mut play);
+    if shot.flies_over || !matches!(between, Between::Wall { .. }) {
+        // Its echoes off the mirrors are looked for one by one, wherever the gun is.
+        let to_mirrors = if shot.flies_over { &WayIn::Free } else { &ours };
+        passing_bullet(shot, listener, site, to_mirrors, &head, &mut play);
         scattered_shock(shot, listener, site, &ours, &head, &mut play);
     }
 }
@@ -1798,17 +1804,38 @@ fn working_action(
 
 /// The bullet's shock as it reaches `ear`, and where on its way it was made.
 fn shock_at(shot: &Shot, ear: Vec3) -> Option<(Crack, Vec3)> {
-    let to = sub(ear, shot.muzzle);
-    let ahead = dot(to, shot.aim);
+    let bullet = (shot.gun.cartridge, shot.round.velocity);
+    crack_of(bullet, (shot.muzzle, shot.aim), shot.range, ear)
+}
+
+/// Where the crack that a listener at `ear` hears of a bullet this fast is made, if
+/// they hear one.
+pub fn crack_made_at(
+    (gun, velocity): (&Gun, f64),
+    line: (Vec3, Vec3),
+    range: f32,
+    ear: Vec3,
+) -> Option<Vec3> {
+    crack_of((gun.cartridge, velocity), line, range, ear).map(|(_, made)| made)
+}
+
+fn crack_of(
+    (cartridge, velocity): (&Cartridge, f64),
+    (muzzle, aim): (Vec3, Vec3),
+    range: f32,
+    ear: Vec3,
+) -> Option<(Crack, Vec3)> {
+    let to = sub(ear, muzzle);
+    let ahead = dot(to, aim);
     let aside = (dot(to, to) - ahead * ahead).max(0.0).sqrt();
     let crack = shockwave::crack(
-        shot.gun.cartridge,
-        shot.round.velocity,
+        cartridge,
+        velocity,
         f64::from(ahead),
         f64::from(aside),
-        f64::from(shot.range),
+        f64::from(range),
     )?;
-    let made = along(shot.muzzle, shot.aim, crack.made_at as f32);
+    let made = along(muzzle, aim, crack.made_at as f32);
     Some((crack, made))
 }
 
@@ -2099,6 +2126,7 @@ mod tests {
             muzzle,
             aim,
             range: 300.0,
+            flies_over: false,
             own,
             at: 0.0,
             around: None,
@@ -3246,6 +3274,41 @@ mod tests {
         let paths = mirrored(&shot, &listener(), &site, &WayIn::Free);
         assert_eq!(paths.len(), 1);
         assert!(paths[0].distance < 5.0, "{}", paths[0].distance);
+    }
+
+    /// Behind a car the gun is out of sight, and its bullets still come by overhead.
+    #[test]
+    fn a_bullet_over_the_car_cracks_and_one_into_the_wall_does_not() {
+        let round = round(Muzzle::FlashHider);
+        let hidden = Between::Wall {
+            around: None,
+            other: None,
+            shared: 0.0,
+            thickness: 1.8,
+            material: Material::Metal,
+        };
+        let past = shot(&round, [2.0, -60.0, 1.0], [0.0, 1.0, 0.0], false);
+        let over = Shot {
+            flies_over: true,
+            ..past
+        };
+        let heard = |shot| voices(shot, &field(), &hidden).len();
+        assert!(heard(&over) > heard(&past));
+        let made = crack_made_at(
+            (past.gun, round.velocity),
+            (past.muzzle, past.aim),
+            past.range,
+            [0.0; 3],
+        );
+        let made = made.expect("it is faster than sound");
+        assert!(made[1] > -10.0 && made[1] < 0.0, "{made:?}");
+        let stopped = crack_made_at(
+            (past.gun, round.velocity),
+            (past.muzzle, past.aim),
+            30.0,
+            [0.0; 3],
+        );
+        assert!(stopped.is_none());
     }
 
     #[test]
